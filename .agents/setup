@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb (Debian, x64) to build, test and pack CodeAlta: toolchains, system libraries and packages.
+# It does not compile: the output of a solution build is too large for an orb snapshot.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
+
+step() {
+    local label=$1 start=$SECONDS
+    shift
+    echo "==> $label"
+    "$@"
+    echo "    $label: $((SECONDS - start))s"
+}
+
+# Edge for the browser tests, as on the Ubuntu runner of CI; GTK 4 and WebKitGTK for the window of CodeAlta Desktop;
+# bubblewrap and slirp4netns for the sandbox of sessions; tini to run the tests under a parent that reaps processes.
+system_packages() {
+    local package missing=()
+    for package in libgtk-4-1 libwebkitgtk-6.0-4 bubblewrap slirp4netns tini microsoft-edge-stable; do
+        [ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" = installed ] || missing+=("$package")
+    done
+    [ "${#missing[@]}" -gt 0 ] || return 0
+    if [[ " ${missing[*]} " == *" microsoft-edge-stable "* ]]; then
+        curl -fsSL --compressed https://packages.microsoft.com/keys/microsoft.asc |
+            sudo tee /usr/share/keyrings/microsoft-edge.asc >/dev/null
+        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-edge.asc] https://packages.microsoft.com/repos/edge stable main" |
+            sudo tee /etc/apt/sources.list.d/microsoft-edge.list >/dev/null
+    fi
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+}
+
+# The .NET SDK of src/global.json, where the system has .NET: the built applications find it without DOTNET_ROOT.
+dotnet_sdk() {
+    if ! (cd src && dotnet --version) >/dev/null 2>&1; then
+        curl -fsSL --compressed https://dot.net/v1/dotnet-install.sh |
+            sudo bash -s -- --jsonfile "$PWD/src/global.json" --install-dir /usr/share/dotnet
+        sudo ln -sfn /usr/share/dotnet/dotnet /usr/local/bin/dotnet
+    fi
+    (cd src && dotnet --version)
+}
+
+# The frontend needs Node.js 24.3 or newer; CI uses Node 24. A newer Node of the orb is kept.
+node_js() {
+    if ! node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 24 || (a === 24 && b >= 3) ? 0 : 1)' 2>/dev/null; then
+        local base=https://nodejs.org/dist/latest-v24.x archive
+        archive=$(curl -fsSL --compressed "$base/SHASUMS256.txt" | awk '/linux-x64\.tar\.xz$/ { print $2 }')
+        curl -fsSL "$base/$archive" | sudo tar -xJ -C /usr/local --strip-components=1 --no-same-owner
+    fi
+    node --version
+}
+
+# lunet builds the website (site/). ~/.local/bin is already on the PATH of the orb. lunet targets .NET 10: roll forward.
+lunet_tool() {
+    [ -x "$HOME/.local/bin/lunet" ] ||
+        dotnet tool install lunet --tool-path "$HOME/.local/bin" --allow-roll-forward
+}
+
+nuget_packages() {
+    dotnet restore src/CodeAlta.slnx --verbosity quiet
+}
+
+# The restore the build runs: npm ci, skipped while node_modules matches the lockfile, so the first build does not
+# install again. It needs @neoastra/client, a local package of the NeoAstra NuGet package, staged without compiling.
+npm_packages() {
+    local project=src/CodeAlta/CodeAlta.csproj tool
+    dotnet msbuild "$project" -t:NeoAstraStageFrontendClient -verbosity:quiet
+    tool=$(dotnet msbuild "$project" -getProperty:NeoAstraToolPath)
+    dotnet exec "$tool" frontend restore --config src/CodeAlta/neoastra.json
+}
+
+# What an agent needs to know to run the tests in an orb.
+agent_notes() {
+    local notes="$HOME/.config/amp/AGENTS.md"
+    mkdir -p "$(dirname "$notes")"
+    ! grep -qs '^## CodeAlta tests in this orb$' "$notes" || return 0
+    cat >>"$notes" <<'EOF'
+
+## CodeAlta tests in this orb
+
+Run `dotnet test` and `npm test` one after the other, not in parallel, each as
+`CODEALTA_TEST_TIME_SCALE=4 tini -s -- setsid -w <command>`. The time limits of a developer machine are too short
+here. Without `tini -s` killed orphan processes stay as zombies, which fails `ShellCommandTool_*` tests, and
+without `setsid -w` a .NET test run can be ended by SIGHUP.
+EOF
+}
+
+step "System packages" system_packages
+step ".NET SDK" dotnet_sdk
+step "Node.js" node_js
+step "lunet" lunet_tool
+step "NuGet packages" nuget_packages
+step "npm packages" npm_packages
+step "Agent notes" agent_notes

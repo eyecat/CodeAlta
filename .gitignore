@@ -383,3 +383,6 @@ PublicSignInBuild.g.cs
 
 # Compiled outputs of bundled artifact samples (rebuilt on demand under generated/)
 src/CodeAlta.Catalog/BuiltinSkills/**/generated/
+
+# Amp orb portal registrations
+.amp/portals/*
