@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Prepares an Amp orb (Debian, x64) to build, test and pack CodeAlta: toolchains, system libraries and packages.
 # It does not compile: the output of a solution build is too large for an orb snapshot.
+#
+# The orb-setup branch holds only this script and is never merged into main. The pre-setup script of the Amp project
+# runs it on the branch the orb checked out. A push here does not rebuild the cached snapshot: delete it with
+#   amp projects snapshots delete eyecat/CodeAlta
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cd "$(git rev-parse --show-toplevel)"
 
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 

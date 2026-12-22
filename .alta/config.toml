@@ -1,5 +1,0 @@
-[plugins]
-[plugins.mcp]
-[plugins.mcp.servers]
-[plugins.mcp.servers.codealta-dev]
-enabled = true

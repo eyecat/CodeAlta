@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "codealta-dev": {
-      "type": "http",
-      "url": "http://127.0.0.1:2583/mcp"
-    }
-  }
-}
