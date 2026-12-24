@@ -288,11 +288,22 @@ Ordered by what can be built without leaving the invariants.
   whether that is worth showing is decided when it is built.
 - **Codex CLI.** The interactive interface is a client of an app-server. Started with `--remote` on a server the
   host started for that terminal, the host can be a second client of the same thread and gets text deltas, items,
-  status and approvals, and can send with `turn/start`, `turn/steer`, `thread/queue/add`. Open points before any code:
-  the app-server is marked experimental; joining a running thread is a call named `thread/resume`, which here
-  subscribes to the live thread of the same server and starts nothing, to be proven; the PTY child is then the
-  interface and the engine is the server, so the identity to keep is the server's; what the second client sees when
-  the interface changes thread is unknown. Built-in commands have no listing, so the picker would show skills only.
+  status and approvals, and can send with `turn/start`, `turn/steer`, `thread/queue/add`.
+  **Proven on the real 0.180.0 binary** with a slow local provider (2026-12-24): `codex app-server --listen
+  unix://PATH`, the interface with `--remote unix://PATH`, a second client over WebSocket on the same socket. During
+  an answer the second client called `thread/loaded/list` and `thread/resume`: it was given the turn in progress with
+  the text written so far, then every `item/agentMessage/delta` to `turn/completed`. The app-server and the interface
+  kept their PID and start time, no process was started, one rollout file. What the proof also showed:
+  - `turn/steer` from the second client was shown by the interface as a user message and **aborted the model request
+    in flight**: the provider saw the first request end early and a new one with the steering message. For Codex,
+    sending while busy interrupts the answer being written; Chat has to say so, or use `thread/queue/add` (not tried).
+  - The server had a second loaded thread, an auxiliary one of the interface that it closes by itself. The adapter
+    must find the thread of the interface by an identity (`thread/started` after its own connection, or the session
+    id of a hook), never by taking the first loaded thread.
+  - Still open: the app-server is marked experimental; the PTY child is the interface and the engine is the server,
+    so the identity to keep is the server's, which the host starts and stops with the terminal; what a second client
+    is told when the interface changes thread (`/new`, `/resume`); which client wins an approval both can answer.
+  Built-in commands have no listing, so the picker would show skills only.
 - **Grok Build.** The same shape as Codex through leader mode (`--leader`, a hidden flag; refused with a sandbox
   profile; the leader outlives the interface and has to be stopped). Read in the public source, which is older than
   the binary. Not built until it is proven on the current binary.
