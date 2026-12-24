@@ -1,0 +1,336 @@
+---
+status: design
+---
+
+# Live Console ↔ Chat switching for terminal agents
+
+Branch `live-console-chat-switching`, from `origin/main` 5e4d965a3.
+
+## Why
+
+A coding agent that runs in a terminal of CodeAlta (Pi, Claude Code, Codex...) can only be read and driven through
+its own terminal interface. The user wants a second presentation of the same running agent, a graphical Chat, and to
+go from one to the other during a turn. The agent process is never restarted, resumed or doubled: the view is a
+preference of the tab, the terminal agent stays the only execution engine.
+
+## What changes for the user
+
+- **New agent terminal.** The terminal list and the header of a terminal offer the agents found on the `PATH`. One
+  starts as the program of a new terminal, in the folder of the project.
+- **Console / Chat selector** in the header of an agent terminal, per tab. Console is the terminal as today. Chat
+  shows the conversation of the same process: recorded messages, the answer being written, tool calls, and a composer.
+- **The composer** sends to the running agent. It says what the agent did with the message (sent, queued behind the
+  running answer, refused, uncertain) and never sends twice by itself.
+- **The `/` picker** of the composer lists what this running agent offers, as the agent reports it. Nothing is listed
+  for an agent that cannot report it; `/name` can still be typed.
+- **Honest partial support.** What an agent cannot give is said in Chat (no live text, no safe sending, no command
+  list), each on its own, and Console always works.
+
+## Invariants
+
+1. A view change calls nothing that reaches the process: no write, no resize, no signal, no attach of a second
+   engine. It is page state only.
+2. The terminal runtime (`DesktopTerminal`) stays the only owner of the PTY and the process. Nothing new starts,
+   stops or replaces the program of a terminal.
+3. Chat never starts an agent process, an RPC/ACP/SDK session, a resume or a fork to get data.
+4. Automated input is written only to a target the host verified at the moment of the write. Unknown means disabled.
+5. No command, skill or template name is written in CodeAlta's source or resources.
+6. Nothing is added to the model's context: no prompt, skill or tool. The integration only observes, and delivers
+   what the user wrote.
+
+## What exists (5e4d965a3)
+
+| Concern | Where | State |
+| --- | --- | --- |
+| PTY and process | `CodeAlta.Core/Terminals` (`PseudoTerminal`, Unix `posix_spawn` in a new session, ConPTY) | Reused as is, plus the start time of the process |
+| Terminal runtime | `Desktop/Terminals/DesktopTerminals.cs`, `DesktopTerminal.cs` | Reused. Lives without a window; `Create(request, program)` already runs one program in the place of a shell |
+| Host-side screen | `TerminalScreen` (modes, alternate screen, OSC 133/633), `TerminalHistory` (2 MB) | Reused: bracketed-paste mode for the PTY input route, screen text for the preview |
+| Window clients | `TerminalFeed`, `Desktop/Rpc/TerminalsRpc.cs`, `frontend/src/terminal/terminalHub.ts` | Reused. Detach keeps the program; attach replays |
+| Tab | `frontend/src/terminal/TerminalPanel.tsx`, `terminalWorkspace.ts` | Extended with the selector; xterm stays mounted under Chat |
+| Timeline rendering | `frontend/src/timeline.ts` (`TimelineItem`), `TimelineMessage`, `ToolCallViews`, `MarkdownContent` | Reused through a mapping from agent messages to `TimelineItem` |
+| Prompt editor and picker shell | `PromptEditor.tsx`, `promptPicker`, `SkillPromptPicker.tsx` | Editor reused; a new picker fed by the agent, same shell |
+| Session composer | `OwnedSessionPanel.tsx` | Not reused: bound to CodeAlta sessions, journals and permissions |
+| Claude Code, ACP, Codex executors | `CodeAlta.Agent.Claude`, `CodeAlta.Plugin.Acp`, `CodeAlta.Plugin.CodexCli` | Untouched and separate: they own their own processes |
+| Claude Code transcripts | `ClaudeCodeTranscriptReader`, `ClaudeCodeLiveSessions` | Candidate recorded-history reader of the Claude Code adapter |
+
+Missing today: any notion of an agent in a terminal, the identity of the process beyond its PID, a check of the
+target before a write, a channel from the agent to the host, a chat view of a terminal, an agent's command list.
+
+## Design
+
+```
+page                        host (alta)                               agent process (PTY child)
+TerminalPanel               DesktopTerminal ── PTY ────────────────── pi / claude / codex ...
+ ├ Console (xterm) ─ terminals RPC ─┘   │                               │
+ └ Chat ─ terminalAgents RPC ─ TerminalAgent ── TerminalAgentLink ──── per-launch extension or hooks
+            (snapshot, watch,     ├ adapter (capabilities)   (loopback, token of the launch)
+             send, commands)      ├ LiveConversation
+                                  └ InputRouter
+```
+
+### Launch: the agent is the program of the terminal
+
+`DesktopTerminals.Create(request, program)` starts the agent directly, so the child of the PTY is the agent, not a
+shell. Its identity is `(terminal id, launch id, PID, process start time)`, taken by the host when it starts the
+process: nothing is self-reported. The launch id is a random value made for each start; a terminal has one launch, so
+"the agent was replaced in the same terminal" cannot happen without a new launch id. When the program ends, the agent
+is gone and Chat becomes read-only over what it last knew.
+
+An agent typed by hand in a shell terminal is not recognized in this version: it gets Console only. Recognizing it is
+a later adapter concern (foreground process of the PTY), kept out so that the first version never guesses a target.
+
+### `ITerminalAgentAdapter` (host, `Desktop/Terminals/Agents`)
+
+One adapter per agent; the page has no agent names in its logic.
+
+- `Detect()`: the executable on the `PATH`, its version (`--version`), whether the version is one the adapter knows.
+- `Launch(context)`: the `TerminalProgram` (arguments, environment) with what the adapter loads per launch: an
+  extension file or a settings file written under the state root, never the user's configuration.
+- `Capabilities`: one state per capability below, which the adapter updates during the session.
+- Optional parts, each its own interface: recorded history reader, link event translator, input route, command source.
+
+A new agent is a new adapter class registered in one list.
+
+### Capabilities
+
+`History`, `LiveText`, `ToolEvents`, `Lifecycle`, `Identity`, `Submit`, `BusyInput`, `Commands`, `Skills`,
+`Approvals`, `Model`. Each is `supported`, `unavailable`, `temporarily_unavailable`, `denied` or `unknown`, with a
+short reason. They travel with every snapshot, so they change during a session (the link drops, an approval opens, the
+program ends).
+
+### `TerminalAgentLink`: the channel from the agent to the host
+
+A loopback HTTP endpoint of the host (`127.0.0.1`, port chosen by the system), started with the first agent terminal.
+
+- **Credential.** A random 256-bit token per launch, given to the program in its environment with the URL. A request
+  names its launch id and carries the token; the endpoint maps the token to exactly one launch.
+- **The token is not proof of the sender.** Tools and subprocesses of the agent inherit the environment. So: the
+  extension removes both variables from `process.env` as it loads, before any tool runs. The first `hello` of a
+  launch must come within the start window and names the PID, which the host compares with the PID and start time it
+  recorded itself; the link then issues a second secret known only to that connection, and every later request needs
+  it. A second `hello` for a launch that has one is refused. Where an agent only offers hooks that run as child
+  processes (no in-process code), the hook's parent chain is checked against the recorded PID instead.
+- **Direction.** Events go from the agent to the host as `POST`. Commands of the host (deliver this message, list the
+  commands, give the branch) are answered through one long-poll of the extension, so the agent needs no listener.
+- **Bounds.** Body size, event rate and queue length are bounded; an unknown event type, a wrong launch, a bad
+  sequence or an oversized body is dropped and counted. The extension never waits for the host beyond a short
+  timeout, retries events with backoff from its own bounded queue, and does nothing when the host is gone: the agent
+  runs the same without CodeAlta.
+
+### Generation: which conversation the agent is in
+
+The host keeps a `generation` per launch: a counter that only grows. A view switch never changes it. It changes when
+the conversation the process is in changes: another session, a fork, another branch (leaf) of the same session, a
+reload, a compaction that rewrites what precedes, the end of the program.
+
+- **Close before change, acknowledged.** The extension reports `closing(generation)` from the *before* event of the
+  agent (Pi: `session_before_switch`, `session_before_fork`, `session_before_tree`, `session_shutdown`) and waits for
+  the host's acknowledgement, with a bound, before it lets the transition go on. The host retires the generation
+  first, then answers. If the host does not answer in time the transition goes on, and the extension reports the
+  generation closed from then on in every request, so a late delivery is refused by the extension itself.
+- **A cancelled transition** is reported as `reopened(same identity)` and gets a new generation; no timer decides it.
+- **Open is idempotent and ordered.** `open` carries the sequence number of the connection and the native identity
+  (session id, session file, leaf id). An `open` older than the current generation is dropped. A `close` for a launch
+  that has no verified `hello` is dropped.
+- **A lost first `open`** is repaired: every event carries the native identity, so the host asks for `open` again
+  when an event names an identity it does not hold.
+
+### `LiveConversation` (host, per launch)
+
+Holds, for the current generation only: the recorded messages of the branch (a bounded window, older ones paged from
+the reader), the provisional assistant message, tool activity, the lifecycle state (`idle`, `working`, `asking`,
+`unknown`), model and thinking level when reported.
+
+- Events carry a sequence number per connection. Duplicates and older numbers are dropped. A gap marks the state
+  stale and asks the extension for a snapshot, instead of guessing.
+- The provisional message has the identity the agent gives it while it streams (Pi: the message object of
+  `message_start`, numbered by the extension). Updates are coalesced to at most one every 50 ms and sent as the
+  whole text so far up to a bound, as a suffix beyond it.
+- When the durable record arrives (Pi: `turn_end.messageEntryId`), the provisional row is replaced by the record with
+  the same row key, so the page keeps its DOM node and its scroll. Reconciliation is by that identity only, never by
+  text: two identical answers stay two rows.
+- `asking` wins over `working` until an explicit end of the prompt; lifecycle events are applied by sequence, so a
+  late `working` cannot undo a newer `asking`. A link that dropped leaves the state `unknown`, which disables sending.
+- Text is plain Markdown source from the agent's message blocks, never terminal output. The page renders it through
+  the Markdown boundary CodeAlta already uses, which removes control characters.
+
+### Recorded history
+
+Read without a second engine, by what the adapter offers, in this order: the running process itself (Pi: the extension
+answers `branch` from `ctx.sessionManager.getBranch()`, paged), a supported file format read by a parser of the
+adapter (Claude Code: `ClaudeCodeTranscriptReader`), nothing. The composer and the history of a generation are shown
+only once both name the same native identity.
+
+### `InputRouter`
+
+Two routes, chosen by the adapter:
+
+1. **In-process** (preferred): the host asks the extension to deliver the text with the generation it was written
+   for. The extension checks, in the agent's own process and at the moment of delivery, that the session and leaf are
+   still the ones of that generation and that no prompt is open, then calls the agent's API (Pi:
+   `pi.sendUserMessage`, with `deliverAs: "followUp"` while a run is active) and answers what happened.
+2. **PTY** (when an agent has no API): bracketed paste only when the program asked for it (mode 2004), then Enter as
+   a second write. Before each of the two writes, under the lock of the terminal, the router checks: the launch is
+   the same, the process runs and has the recorded start time, the generation is the same, the lifecycle is `idle` (or
+   `working` for an agent whose queueing was verified), no approval is open. A failure after the paste leaves the
+   text in the agent's input line and reports `pasted_not_submitted`; nothing is retried.
+
+Results: `refused` (with why), `delivered`, `queued`, `pasted_not_submitted`, `uncertain`. `uncertain` is what a call
+whose answer was lost becomes; the draft is kept and nothing is resent. A request carries an id the extension
+remembers, so a repeated request is answered with the first result instead of a second delivery.
+
+What "sent while busy" means is the agent's own rule and is said as such. Pi: a message sent during a run waits for
+the current answer and its tool calls, then guides the next answer; it does not interrupt the request in flight.
+Interrupt, Escape and approval answers are not offered from Chat in this version: Console is one click away.
+
+### Drafts
+
+The draft store is a module of the page, outside the panel, keyed by terminal id. A draft records the target it was
+started for (launch id, generation) or `unknown`. A draft whose target is no longer current is kept and shown as
+written for another conversation; the user chooses to send it here or to discard it. A draft started with an unknown
+target never takes a target by itself. While a send is in flight the editor is read-only.
+
+### Commands
+
+`ICommandSource.ListAsync(query)` returns rows of `{ insert, label, description, hint, kind }`, where `kind` is a
+safe category (`command`, `template`, `skill`, `extension`), never a path. Sources by adapter:
+
+- **Pi: the autocomplete provider of the running interface.** The extension registers a provider factory
+  (`ctx.ui.addAutocompleteProvider`) that returns the provider it is given unchanged and keeps a reference. To list,
+  it calls `getSuggestions(["/" + query], 0, length)` on that reference: a virtual line, nothing typed in the
+  terminal. Checked on Pi 1.11.0: the result has the built-in commands, the prompt templates, the extension commands
+  and the skills (`skill:<name>`), with Pi's own filtering (`/zeb` finds `skill:zebra-probe`), and Pi calls the
+  factory again each time it rebuilds the list (reload, settings), so the reference follows.
+- Other agents: their own registry where one is reachable in-process, else the resource discovery the agent itself
+  documents, limited to the scope of the running session, else no list.
+
+The page caches a list per (launch, generation) and asks again when the agent reports a change. An empty or failed
+list closes the picker; typing goes on.
+
+### RPC `terminalAgents` (page to host)
+
+Epoch-checked like `terminals`. `agents` (what can be started), `start`, `snapshot(terminal)`, `watch(terminal)`
+(invalidation events with a revision, then the page reads the snapshot or the changed rows), `older(terminal, cursor)`,
+`send(terminal, launch, generation, requestId, text)`, `commands(terminal, launch, generation, query)`. Message bodies
+are returned only to the window that asks for that terminal; the watch carries no bodies for other terminals.
+
+### Page
+
+- `TerminalPanel` gets a segmented `Console | Chat` control when the terminal is an agent's, with icons alone under a
+  width where the labels would be cut. The choice is kept per tab in the page.
+- Chat is a sibling of `.terminal-host`, not a replacement: the host element stays mounted with `visibility: hidden`
+  and `inert`, so xterm keeps its size, sends no resize and takes no focus or pointer. `hub.show` stays true while
+  the tab is shown, so the host goes on treating the terminal as viewed.
+- The Chat surface has an opaque background from an existing theme variable, checked in both themes.
+- Back to Console: remove `inert`, focus xterm, `fit()`.
+- Scroll: Chat follows the end only while the user is at the end.
+- The picker: opens on `/` as the first character of the draft only; listbox semantics; Up/Down, Tab/Enter insert
+  into the draft, Escape closes; ignores keys during IME composition; closes when it cannot show one row.
+
+## Pi adapter (reference)
+
+Verified on `@earendil-works/pi-coding-agent` 1.11.0, documented extension API.
+
+| Need | Mechanism |
+| --- | --- |
+| Load per launch | `pi -e <file>` with a file written under the state root. User extensions, skills and settings load as usual |
+| Identity | `ctx.sessionManager.getSessionId()`, `getSessionFile()`, `getLeafId()` |
+| Live text | `message_start`, `message_update`, `message_end` |
+| Tools | `tool_execution_start`, `tool_execution_update`, `tool_execution_end` |
+| Lifecycle | `agent_start`, `agent_settled` (final idle), `ui_prompt_start`, `ui_prompt_end` (waiting for the user) |
+| Durable identity of a message | `turn_end.messageEntryId`, `toolResultEntryIds` |
+| Conversation changes | `session_before_switch`, `session_before_fork`, `session_before_tree`, `session_tree`, `session_compact`, `session_shutdown`, `session_start` (with its reason) |
+| History | `ctx.sessionManager.getBranch()` in the running process |
+| Input | `pi.sendUserMessage(text, { deliverAs, expandPromptTemplates: true })` |
+| Commands | The provider observer above |
+
+Known limits to state in Chat: Pi's built-in interactive commands (`/model`, `/tree`, `/settings`...) open screens of
+the terminal interface and do not run through `sendUserMessage`; Chat lists them as the agent does and, when one is
+sent, says it opens in Console and switches there with the text in Pi's editor, unsent. The project trust question
+Pi asks at startup comes before any extension event: until `session_start` arrives, Chat shows that the agent waits
+in Console.
+
+## Capability matrix (researched 2026-12-24)
+
+What each agent can give through a mechanism it supports, for a process started as the program of a terminal. Evidence:
+**R** run on the real CLI here, **S** read in its source, **D** its documentation only. Nothing but the Pi command
+observer has been run end to end yet; a cell is a plan until its adapter passes the acceptance scenario.
+
+| Agent (version) | History | Live text | Tool events | Lifecycle | Identity | Submit | While busy | Commands | Skills | Approvals |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Pi 1.11.0 | yes, in process (D) | yes (D) | yes (D) | yes (D) | session, file, leaf (R) | in-process API (D) | waits for the answer and its tools (D) | full native list (R) | in the list (R) | extension prompts only (D) |
+| Oh My Pi 19.8.14 | yes (S) | yes (S) | yes (S) | yes (S) | session, file, leaf (S) | in-process API (S) | steers by default, can queue (S) | native list, unproven (S) | yes (S) | yes, own events (S) |
+| Codex CLI 0.180.0 | yes, protocol (S) | yes, same server (S) | yes (S) | yes (S) | thread; switch by the TUI unknown | protocol (S) | Enter steers, Tab queues (S) | skills only; built-ins not listed (S) | yes (S) | yes (S) |
+| Grok Build 1.0.116 | yes (S) | leader mode only (S) | leader mode (S) | yes (S) | session; no branch id | leader mode (S) | queues; steer by setting (S) | server commands; pager-local ones not (D) | yes (S) | leader mode (S) |
+| Claude Code 2.1.358 | transcript, internal format (D) | by lines, not tokens (D) | yes (D) | yes (D) | session and source (D) | terminal only | queued to after the tool calls (D) | none for a live process | disk scopes only (D) | yes (D) |
+| Factory Droid 1.41.0 | format undocumented | unknown | yes (D) | partial (D) | session and source (D) | terminal only | after the next tool call (D) | none for a live process | none for a live process | yes (D) |
+| Amp 0.0.1798142443 | server read (R help) | no | local tools only (D) | yes, with a plugin (D) | thread (D) | with a plugin (D) | steers by default (D) | no API | not for the session | yes, with a plugin (D) |
+| ZCode 4.2.0 (CLI 0.18.4) | SQLite, unstable schema (S) | no | hooks in user config only (S) | same | same | terminal only | unverified | not for the session | not for the session | hooks in user config only |
+
+## Other adapters
+
+Ordered by what can be built without leaving the invariants.
+
+- **Oh My Pi.** A second adapter with its own extension file (`omp -e`), not Pi's: the events differ
+  (`session_switch`, `session_before_branch`/`session_branch`, `session_clear`, `tool_approval_requested`/`_resolved`,
+  `plan_review_requested`), `sendUserMessage` steers by default while streaming and expands no template, and the
+  extension is bound again to every sub-agent, so it reports only when `ctx.agent.kind === "main"`. The command
+  observer is the same idea and has to be proven on a real `omp` before the picker is offered.
+- **Claude Code.** Hooks given per launch with `--settings`, of type `http`, post to the link: `SessionStart` (with
+  its source), `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `MessageDisplay` (the
+  answer by batches of completed lines). Recorded history from the transcript with `ClaudeCodeTranscriptReader`.
+  Limits: the ids of `MessageDisplay` are not those of the transcript, so the provisional row is replaced by position
+  in the turn (the hook's `turn_id` and `final`), never by text, and a mismatch falls back to showing the record
+  alone. Input goes through the PTY route. No command list for a live process: no picker.
+- **Factory Droid.** Hooks given per launch with `--settings`; they are commands, so a small sender posts to the link
+  and the parent chain of the sender is checked. Lifecycle, tools, identity and approvals. No history (the format is
+  not documented), no live text, input through the PTY route, no picker. Chat is then a status and activity view;
+  whether that is worth showing is decided when it is built.
+- **Codex CLI.** The interactive interface is a client of an app-server. Started with `--remote` on a server the
+  host started for that terminal, the host can be a second client of the same thread and gets text deltas, items,
+  status and approvals, and can send with `turn/start`, `turn/steer`, `thread/queue/add`. Open points before any code:
+  the app-server is marked experimental; joining a running thread is a call named `thread/resume`, which here
+  subscribes to the live thread of the same server and starts nothing, to be proven; the PTY child is then the
+  interface and the engine is the server, so the identity to keep is the server's; what the second client sees when
+  the interface changes thread is unknown. Built-in commands have no listing, so the picker would show skills only.
+- **Grok Build.** The same shape as Codex through leader mode (`--leader`, a hidden flag; refused with a sandbox
+  profile; the leader outlives the interface and has to be stopped). Read in the public source, which is older than
+  the binary. Not built until it is proven on the current binary.
+- **Amp.** Only a plugin sees the running process, and a plugin loads from `.amp/plugins` of the project or from the
+  user's configuration: there is no per-launch flag. Without changing either, Amp gets Console only. A plugin adapter
+  (state, messages after a turn, sending, no live text, no command list) needs the user to agree to the plugin file.
+- **ZCode.** Nothing can be given per launch and its hooks live in the user's configuration: Console only.
+
+An agent that is detected and has no adapter, or whose version an adapter does not know, starts as a plain agent
+terminal with Console only.
+
+## Acceptance
+
+1. One Pi process (same PID and start time, one launch, no kill, no reader exit, no resize) through: Console, a slow
+   answer starts, Chat shows it growing, Console shows it growing, Chat shows the final message once.
+2. A message sent from Chat during the answer is received by the model after that answer, as Pi does for one typed
+   in Console; one sent when idle starts a turn.
+3. `/new`, `/fork`, `/tree`, `/reload` in Console each retire the generation before the change; a send for the old
+   generation is refused; the draft is kept and marked.
+4. The picker shows a skill, a template and an extension command created for the test, and loses them after they are
+   removed and Pi reloads, with no change to CodeAlta.
+5. Discovery starts no process, sends no provider request and writes nothing to the PTY (checked on the mock provider
+   and on the input of the terminal).
+6. Two agent terminals side by side never see each other's messages or commands.
+7. With the link cut, Console works, Chat says what it lost and sending is disabled; the link coming back restores it.
+8. An agent without an adapter capability shows that capability as unavailable and the rest works.
+
+## Steps
+
+- [ ] Core: start time of the process of a `PseudoTerminal` (Linux `/proc`, macOS `proc_pidinfo`, Windows process times).
+- [ ] Host: `ITerminalAgentAdapter`, registry, detection; `TerminalAgent` beside `DesktopTerminal`; `agents`/`start` RPC.
+- [ ] Host: `TerminalAgentLink` (endpoint, hello, per-connection secret, bounds) with tests of forged, replayed and late requests.
+- [ ] Pi extension (TypeScript resource, built with the frontend): events, close-before-change, long-poll commands.
+- [ ] Host: `LiveConversation` (sequence, coalescing, reconciliation, generation) with tests of duplicate, reordered, missing events.
+- [ ] Page: selector, Chat surface over the mounted terminal, timeline mapping. **Vertical slice: Pi, read-only Chat, switching during a turn.**
+- [ ] Host and page: `InputRouter` (in-process route), draft store, send states.
+- [ ] Host and page: `ICommandSource`, Pi observer, picker.
+- [ ] Other adapters by verified capability; PTY input route where an agent has no API.
+- [ ] Mock slow provider for Pi; live scenario with process evidence and screenshots.
+- [ ] User guide page (`site/docs`), `doc/desktop.md` (the terminal agent boundary).
+- [ ] Independent review: ownership, stale targets, approvals, the link.
