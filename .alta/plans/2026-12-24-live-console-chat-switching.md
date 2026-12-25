@@ -302,7 +302,10 @@ Ordered by what can be built without leaving the invariants.
   - Commands: an `initialize` control request to `claude -p --input-format stream-json --output-format stream-json`
     in the same folder returned 51 commands with description, argument hint, `builtin` and aliases, the project
     command and skill included, without a model request. It is the list of the same binary and configuration, not of
-    the live process, and is said as such. A pasted `/quokka penguin` was expanded by Claude Code
+    the live process, and is said as such. **Not decided:** the brief (section 12) forbids starting another agent
+    in RPC mode only to list commands, so this needs the owner's explicit choice. The alternatives the brief allows
+    are no picker, or a scoped read of the documented command and skill files of the session's scope (project and
+    user `.claude/commands` and `skills`, enabled plugins), which lists no built-in command. A pasted `/quokka penguin` was expanded by Claude Code
     (`UserPromptExpansion`); a command that opens a menu (`/model`) is put in Console instead.
   - Interrupt: Escape through the PTY aborted the request in flight. Model changes: `PostModelSwitch` (D).
   - Not run: `/resume`, a real compaction, sub-agents, plan mode, Windows, a real provider.
