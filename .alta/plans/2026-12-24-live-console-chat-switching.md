@@ -250,7 +250,7 @@ sent, says it opens in Console and switches there with the text in Pi's editor, 
 Pi asks at startup comes before any extension event: until `session_start` arrives, Chat shows that the agent waits
 in Console.
 
-## Capability matrix (researched 2026-12-24)
+## Capability matrix (researched 2026-12-24 and 25)
 
 What each agent can give through a mechanism it supports, for a process started as the program of a terminal. Evidence:
 **R** run on the real CLI here, **S** read in its source, **D** its documentation only. Pi, Oh My Pi and Codex are the adapters built: their rows were run end to end
@@ -262,7 +262,8 @@ in the developer instance where they say R. Every other row is a plan until its 
 | Oh My Pi 19.8.14 | yes, in process (R) | yes (R) | yes (S; no tool ran in the live scenario) | yes (R) | session, file, leaf (R) | in-process API (R) | steers: taken after the current answer (R) | full native list (R) | in the list; run in Console, the API expands none (R) | own events, handled (S; none asked in the live scenario) |
 | Codex CLI 0.180.0 | yes, from the app-server (R) | yes (R) | yes, shell commands (R); patches and MCP calls (S) | yes (R) | thread, followed through `/new` and `/resume` (R) | protocol, on the connection of the interface (R) | joins the turn: the request in flight is aborted and restarts with the message (R) | none: the app-server lists none (R) | not offered | yes: Chat waits, the answer is given in Console (R) |
 | Grok Build 1.0.116 | yes (S) | leader mode only (S) | leader mode (S) | yes (S) | session; no branch id | leader mode (S) | queues; steer by setting (S) | server commands; pager-local ones not (D) | yes (S) | leader mode (S) |
-| Claude Code 2.1.358 | transcript, internal format (D) | by lines, not tokens (D) | yes (D) | yes (D) | session and source (D) | terminal only | queued to after the tool calls (D) | none for a live process | disk scopes only (D) | yes (D) |
+| Claude Code 2.1.358 | transcript file named by the hooks (R) | by completed lines, `MessageDisplay` (R) | yes, hooks (R) | yes: `SessionStart`, `SessionEnd`, `Stop` (R) | session id, followed through `/clear` (R); `/resume` (D) | terminal paste, acknowledged by `UserPromptSubmit` (R) | queued by Claude Code, taken after the answer (R) | from a headless run of the same binary, not the live process (R) | in that list, expanded when sent (R) | yes, answered from the host by the `PermissionRequest` hook, questions included (R) |
+| Antigravity CLI 1.6.4 | internal RPC (R); transcript file (R) | internal RPC (R); none on the documented route | RPC (R); hooks (R) | status-line command, OSC 7501, hooks (R) | conversation id, followed through `/clear` (R); `/resume` not run | internal RPC (R); else terminal paste | queued by the agent (R) | RPC list of 11 (R); the commands of its interface are listed nowhere | RPC (R) | detected (R); answered by RPC (R) or in Console |
 | Factory Droid 1.41.0 | format undocumented | unknown | yes (D) | partial (D) | session and source (D) | terminal only | after the next tool call (D) | none for a live process | none for a live process | yes (D) |
 | Amp 0.0.1798142443 | server read (R help) | no | local tools only (D) | yes, with a plugin (D) | thread (D) | with a plugin (D) | steers by default (D) | no API | not for the session | yes, with a plugin (D) |
 | ZCode 4.2.0 (CLI 0.18.4) | SQLite, unstable schema (S) | no | hooks in user config only (S) | same | same | terminal only | unverified | not for the session | not for the session | hooks in user config only |
@@ -280,12 +281,42 @@ Ordered by what can be built without leaving the invariants.
   no skill or template (the model would get the literal text), so every command of the list is put in the Console
   editor instead of being sent. A skill run in Console is recorded as a `custom_message` attributed to the user:
   Chat shows the text the user typed. The same autocomplete observer gives the native list (104 entries).
-- **Claude Code.** Hooks given per launch with `--settings`, of type `http`, post to the link: `SessionStart` (with
-  its source), `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `MessageDisplay` (the
-  answer by batches of completed lines). Recorded history from the transcript with `ClaudeCodeTranscriptReader`.
-  Limits: the ids of `MessageDisplay` are not those of the transcript, so the provisional row is replaced by position
-  in the turn (the hook's `turn_id` and `final`), never by text, and a mismatch falls back to showing the record
-  alone. Input goes through the PTY route. No command list for a live process: no picker.
+- **Claude Code (designed, every part run on 2.1.358 with a mock model on 2026-12-25).** The shape is Alma's,
+  which reads the transcript and types into the terminal, with hooks added where Alma reads the screen. One settings
+  file per launch, given with `--settings`, holds the hooks; nothing is installed in the user's configuration.
+  - Binding: `SessionStart` gives the session id, the transcript path and the source (`startup`, `resume`, `clear`,
+    `compact`, `fork`). It supports command hooks only, so a small sender posts it to the link; every other hook is
+    of type `http` with the token in a header taken from an allowed variable. `/clear` gave `SessionEnd` (`clear`)
+    then `SessionStart` (`clear`) with a new id and file: a new generation.
+  - Recorded history: the transcript, with `ClaudeCodeTranscriptReader`, followed from a byte offset.
+  - Live text: `MessageDisplay`, by batches of completed lines (`turn_id`, `message_id`, `index`, `final`, `delta`).
+    Its ids are not those of the transcript, so the provisional row is replaced by position in the turn.
+  - Tools: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`.
+  - Submit: the PTY route (bracketed paste, then Enter). `UserPromptSubmit` carries the prompt and is the
+    acknowledgement: `delivered` when it arrives, `pasted_not_submitted` when it does not. A message sent during an
+    answer was queued by Claude Code, acknowledged at once and given to the model once, after the answer.
+  - Approvals: a `PermissionRequest` hook held by the host. The dialog shows in Console at the same time; an
+    `allow` from the hook dismissed it and ran the tool; an answer given in Console first ran the tool and the late
+    answer of the hook did nothing; a lost hook connection left the dialog in Console. `AskUserQuestion` was
+    answered the same way with `updatedInput.answers`. `ExitPlanMode` is documented to work alike and was not run.
+  - Commands: an `initialize` control request to `claude -p --input-format stream-json --output-format stream-json`
+    in the same folder returned 51 commands with description, argument hint, `builtin` and aliases, the project
+    command and skill included, without a model request. It is the list of the same binary and configuration, not of
+    the live process, and is said as such. A pasted `/quokka penguin` was expanded by Claude Code
+    (`UserPromptExpansion`); a command that opens a menu (`/model`) is put in Console instead.
+  - Interrupt: Escape through the PTY aborted the request in flight. Model changes: `PostModelSwitch` (D).
+  - Not run: `/resume`, a real compaction, sub-agents, plan mode, Windows, a real provider.
+- **Antigravity CLI (researched and run on 1.6.4 with a mock Gemini endpoint; route not decided).** A native binary
+  with its own language server, not a fork of Gemini CLI. Two routes:
+  - Internal RPC: `ANTIGRAVITY_SERVER_CSRF_TOKEN` set for the launch opens the loopback server of the interface's
+    own process (port read from `--log-file`). `GetCascadeTrajectorySteps`, `StreamAgentStateUpdates` (text as it
+    is generated), `SendUserCascadeMessage`, `CancelCascadeInvocation`, `HandleCascadeUserInteraction` (approval
+    allowed and denied from outside, the interface said "Answered from another device"), `GetSlashCommands`,
+    `GetAllSkills` were all run. It is undocumented and its names may change with any version.
+  - Documented surfaces only: `--settings` for the launch with a status-line command (state, conversation id,
+    transcript path), `AGY_CLI_OSC7501=on` (state and kind of a block in the terminal stream), command hooks from
+    `--add-dir` (which also shows that folder to the agent), the transcript file (written per completed step, no
+    partial text), and the PTY route for input. No live text, no command list, approvals in Console.
 - **Factory Droid.** Hooks given per launch with `--settings`; they are commands, so a small sender posts to the link
   and the parent chain of the sender is checked. Lifecycle, tools, identity and approvals. No history (the format is
   not documented), no live text, input through the PTY route, no picker. Chat is then a status and activity view;
