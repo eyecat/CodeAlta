@@ -71,7 +71,8 @@ internal sealed record TerminalTyped(bool Sent, bool Settled, TerminalCommandTex
 /// <param name="CursorRow">The row of the cursor, from 0.</param>
 /// <param name="CursorColumn">The column of the cursor, from 0.</param>
 /// <param name="Alternate">Whether a program that draws the whole screen has its own screen up.</param>
-internal sealed record TerminalScreenText(IReadOnlyList<string> Rows, int CursorRow, int CursorColumn, bool Alternate);
+/// <param name="Columns">Its width.</param>
+internal sealed record TerminalScreenText(IReadOnlyList<string> Rows, int CursorRow, int CursorColumn, bool Alternate, int Columns);
 
 /// <summary>
 /// One terminal of the application: a program behind a pseudo-terminal, the text it shows, and what it wrote
@@ -93,9 +94,11 @@ internal sealed partial class DesktopTerminal : IDisposable
     /// <param name="Turn">For a text that is written on a condition: what is asked when its turn comes; null otherwise.</param>
     private readonly record struct Input(byte[] Data, Turn? Turn);
 
-    private sealed class Turn(Func<bool> ready)
+    private sealed class Turn(Func<bool> ready, Func<bool>? claim)
     {
         public readonly Func<bool> Ready = ready;
+        /// <summary>Asked last, once, when the text is about to be written.</summary>
+        public readonly Func<bool>? Claim = claim;
         /// <summary>What was typed in the terminal when it was decided, this text included.</summary>
         public long Typed;
         /// <summary>Whether the text was written, once that was decided. Under the lock of the terminal.</summary>
@@ -233,8 +236,12 @@ internal sealed partial class DesktopTerminal : IDisposable
     /// <param name="since">What an earlier call gave as <paramref name="typed"/>, or null.</param>
     /// <param name="ready">Whether the screen is the expected one. It is called under the lock of the terminal.</param>
     /// <param name="typed">Counts what was typed in the terminal, this text included.</param>
+    /// <param name="claim">
+    /// Whether whoever sends the text still wants it, asked once, after everything else and right before it is written.
+    /// It is called under the lock of the terminal, and so takes no lock of its own. Null for a text nothing calls back.
+    /// </param>
     /// <returns>Whether the text was sent.</returns>
-    internal bool WriteWhen(string text, long? since, Func<TerminalScreenText, bool> ready, out long typed)
+    internal bool WriteWhen(string text, long? since, Func<TerminalScreenText, bool> ready, out long typed, Func<bool>? claim = null)
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(ready);
@@ -244,10 +251,11 @@ internal sealed partial class DesktopTerminal : IDisposable
         {
             typed = _typed;
             var expected = since ?? _typed;
-            bool Ready() => _running && !_arrived && _typed == expected && _screen.Has(2004) && ready(ReadScreen());
+            // What the program wrote while its screen was looked at, or half of a sequence, can change that screen.
+            bool Ready() => _running && !_arrived && _typed == expected && _screen.AtRest && _screen.Has(2004) && ready(ReadScreen()) && !_arrived;
             if (_pendingInput > 0 || data.Length > MaximumPendingInput || !Ready()) return false;
             if (data.Length == 0) return true;
-            turn = new Turn(Ready);
+            turn = new Turn(Ready, claim);
             if (!_input.Writer.TryWrite(new Input(data, turn))) return false;
             _pendingInput += data.Length;
         }
@@ -352,7 +360,7 @@ internal sealed partial class DesktopTerminal : IDisposable
         lock (_gate)
         {
             var (row, column) = _screen.Cursor;
-            return new TerminalScreenText(_screen.ScreenRows(), row, column, _screen.Alternate);
+            return new TerminalScreenText(_screen.ScreenRows(), row, column, _screen.Alternate, _columns);
         }
     }
 
@@ -533,8 +541,8 @@ internal sealed partial class DesktopTerminal : IDisposable
             {
                 _arrived = true;
                 var count = decoder.GetChars(bytes, 0, read, characters, 0, flush: false);
+                // The start of a letter alone is not on the screen: its rest comes next.
                 if (count > 0) Accept(characters.AsSpan(0, count));
-                else _arrived = false;
             }
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException)
@@ -630,7 +638,7 @@ internal sealed partial class DesktopTerminal : IDisposable
         {
             // Whoever sent it no longer waits.
             if (turn.Decided.Task.IsCompleted) return false;
-            var ready = turn.Ready();
+            var ready = turn.Ready() && turn.Claim?.Invoke() != false;
             if (ready) turn.Typed = ++_typed;
             turn.Decided.SetResult(ready);
             return ready;

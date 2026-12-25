@@ -97,6 +97,8 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     private string? _shown, _told;
     private long _introduced, _transcriptEpoch = -1;
     private int _withoutState, _withoutEditor, _withoutLog, _elsewhere;
+    // When the transcript that is followed was found not to be there yet, in milliseconds since 1970.
+    private long? _absent;
     private long _sequence;
     private Task? _cleanup;
 
@@ -178,12 +180,21 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     [GeneratedRegex(@"\A\s*▸ (.+) \(alt\+m to send immediately\)\s*\z")]
     private static partial Regex KeptLine();
 
-    /// <summary>How many times a screen shows a message among those the program keeps for after the answer it works on.</summary>
+    /// <summary>
+    /// How many times a screen shows a message among those the program keeps for after the answer it works on: exactly
+    /// the message, on the rows right above the rule of its editor. The same words anywhere else are of a conversation.
+    /// </summary>
     internal static int Kept(TerminalScreenText screen, string message)
     {
         ArgumentNullException.ThrowIfNull(screen);
         ArgumentNullException.ThrowIfNull(message);
-        return screen.Rows.Count(row => KeptLine().Match(row) is { Success: true } kept && ClaudeConversation.Same(kept.Groups[1].Value, message));
+        if (AgentEditor.Read(screen, Prompt.Mark) is not { } editor) return 0;
+        var count = 0;
+        for (var row = screen.CursorRow - editor.Row - 2; row >= 0 && KeptLine().Match(screen.Rows[row]) is { Success: true } kept; row--)
+        {
+            if (kept.Groups[1].Value == message) count++;
+        }
+        return count;
     }
 
     // The log says where the server listens, once, and each conversation the interface starts to show; the state
@@ -228,6 +239,8 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
                     _ready.TrySetResult();
                 }
                 if (route == Route.Server && _shown is { } shown) Show(shown);
+                // What contradicts the conversation that is open stops what is sent to it at once; it is left later.
+                Carry(output => _conversation.Doubted(route == Route.Server ? Elsewhere(told) : _withoutState > 0, output));
                 if (route == Route.Server && Astray(told)) (route, _) = (Route.Documented, LeaveServer(CancellationToken.None));
                 if (route == Route.Documented) Read(agent, told);
                 Carry(_conversation.Tick);
@@ -242,9 +255,15 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     private bool Astray(string? told)
     {
         if (told is null) return _withoutLog >= LooksWithoutState;
-        using var document = JsonDocument.Parse(told);
-        lock (_gate) _elsewhere = _conversation.IsElsewhere(document.RootElement) ? _elsewhere + 1 : 0;
+        lock (_gate) _elsewhere = Elsewhere(told) ? _elsewhere + 1 : 0;
         return _elsewhere >= LooksWithoutState;
+    }
+
+    private bool Elsewhere(string? told)
+    {
+        if (told is null) return false;
+        using var document = JsonDocument.Parse(told);
+        return _conversation.IsElsewhere(document.RootElement);
     }
 
     // What the command of the settings last wrote: the state of the program, as one JSON object. Null when there is
@@ -261,7 +280,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
                 var bytes = new byte[(int)Math.Min(stream.Length, MaximumStateBytes)];
                 stream.ReadExactly(bytes);
                 using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
-                if (document.RootElement.ValueKind == JsonValueKind.Object)
+                if (AntigravityConversation.IsState(document.RootElement))
                 {
                     _withoutState = 0;
                     return _told = document.RootElement.GetRawText();
@@ -295,16 +314,23 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
         if (_transcript is not null && _transcriptEpoch == epoch)
         {
             var fresh = _transcript.Fresh();
-            if (fresh.State == AppendedState.Rewritten) Carry(_conversation.Reopen);
-            else if (fresh.Lines.Count > 0) Carry(output => _conversation.Lines(fresh.Lines, record: false, cut: false, output));
+            // One that is there only now and began before is the record of a conversation that goes on, not of a new one.
+            if (fresh.State == AppendedState.Rewritten || (fresh.Lines.Count > 0 && _absent is { } absent && AntigravityConversation.BeginBefore(fresh.Lines, absent))) Carry(_conversation.Reopen);
+            else if (fresh.Lines.Count > 0)
+            {
+                _absent = null;
+                Carry(output => _conversation.Lines(fresh.Lines, record: false, cut: false, output));
+            }
             return;
         }
         var file = new AppendedFile(path, MaximumTranscriptBytes);
         var record = file.Record();
         // The record is not known until its file can be read: the host waits for it. A conversation the program just
-        // started has no file until its first message: nothing was said in it.
-        if (record.State == AppendedState.Unreadable) return;
-        (_transcript, _transcriptEpoch) = (file, epoch);
+        // started has no file until its first message: nothing was said in it. One that held something has lost its file.
+        bool held;
+        lock (_gate) held = _conversation.HasRecord;
+        if (record.State == AppendedState.Unreadable || (record.State == AppendedState.Missing && held)) return;
+        (_transcript, _transcriptEpoch, _absent) = (file, epoch, record.State == AppendedState.Missing ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : null);
         Carry(output => _conversation.Lines(record.Lines, record: true, record.Cut, output));
     }
 
@@ -542,19 +568,13 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
 
     private async Task TypeAsync(TerminalAgent agent, TypedMessage message, CancellationToken cancellationToken)
     {
-        bool Holding(Action step)
+        void Tell(Action<AntigravityOutput> tell) => Carry(output =>
         {
-            lock (_gate)
-            {
-                if (!_conversation.Sends(message.Command)) return false;
-                step();
-                return true;
-            }
-        }
+            if (_conversation.Sends(message.Command)) tell(output);
+        });
         try
         {
-            await TypedMessage.TypeAsync(message, agent, Prompt, Holding, (status, reason) => Carry(output => _conversation.End(status, reason, output)), _conversation.Entered,
-                Kept, () => Carry(_conversation.Queued), cancellationToken).ConfigureAwait(false);
+            await TypedMessage.TypeAsync(message, agent, Prompt, (status, reason) => Tell(output => _conversation.End(status, reason, output)), Kept, () => Tell(_conversation.Queued), cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
     }

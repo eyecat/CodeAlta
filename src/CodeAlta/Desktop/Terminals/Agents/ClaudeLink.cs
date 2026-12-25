@@ -283,17 +283,14 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
 
     private async Task TypeAsync(TerminalAgent agent, TypedMessage message, CancellationToken cancellationToken)
     {
-        bool Holding(Action step)
-        {
-            lock (_gate)
-            {
-                if (!_conversation.Sends(message.Command)) return false;
-                step();
-                return true;
-            }
-        }
         // After Enter, Claude Code says itself that it took the message.
-        try { await TypedMessage.TypeAsync(message, agent, Prompt, Holding, (status, reason) => Carry(output => _conversation.End(status, reason, output)), _conversation.Entered, null, static () => { }, cancellationToken).ConfigureAwait(false); }
+        try
+        {
+            await TypedMessage.TypeAsync(message, agent, Prompt, (status, reason) => Carry(output =>
+            {
+                if (_conversation.Sends(message.Command)) _conversation.End(status, reason, output);
+            }), null, static () => { }, cancellationToken).ConfigureAwait(false);
+        }
         catch (OperationCanceledException) { }
     }
 

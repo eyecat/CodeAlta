@@ -70,10 +70,12 @@ internal sealed class ClaudeConversation
         public JsonObject? Shown;
         public string? Input;
         public IReadOnlyList<string> Labels = [];
-        // How many looks in a row found the editor of Claude Code in place of this question.
+        // Whether Console was seen to show something else than the editor while this was the question it asks, and how
+        // many looks in a row found the editor since.
+        public bool Seen;
         public int Looks;
         // What Chat answered it with, and when the hook was given that; Claude Code then says what became of it.
-        public (string Command, bool Allows)? Answer;
+        public (string Command, bool Allows, string? Label)? Answer;
         public long? Given;
         public bool Told;
     }
@@ -86,6 +88,8 @@ internal sealed class ClaudeConversation
     private readonly Dictionary<string, (string? Owner, string Tool, string Input)> _calls = new(StringComparer.Ordinal);
     // The oldest first, which is the one Console shows.
     private readonly List<Question> _questions = [];
+    // Those Console no longer shows since Chat answered them, until Claude Code says whose answer it took.
+    private readonly List<Question> _closed = [];
     private readonly HashSet<string> _running = new(StringComparer.Ordinal);
     private readonly HashSet<string> _retired = new(StringComparer.Ordinal);
     // The start of a session that was left before, told while the one that followed it had not ended: it is either
@@ -142,7 +146,8 @@ internal sealed class ClaudeConversation
             {
                 if (name == "SessionStart" && Text(hook, "source") == "resume")
                 {
-                    if (_open)
+                    // Told again, it says no more than the first time.
+                    if (_open || _contested is not null)
                     {
                         Close(output, "contested");
                         _contested = (session, Text(hook, "transcript_path"), Text(hook, "cwd"), Text(hook, "model"));
@@ -158,7 +163,8 @@ internal sealed class ClaudeConversation
         else if (_contested is not null && !_open && name != "SessionStart")
         {
             if (name == "SessionEnd") { Resume(output); return; }
-            // The session that was shown goes on: the start was told late.
+            // The session that was shown goes on: the start was told late, and is not believed when this one ends either.
+            _contested = null;
             Recorded = true;
             Open(output);
         }
@@ -194,7 +200,8 @@ internal sealed class ClaudeConversation
             // The question of this call was told first.
             if (_questions.FindAll(asked => asked.Call is null && asked.About == _calls[called]) is [var early]) early.Call = called;
         }
-        else if (name is "PostToolUse" or "PostToolUseFailure" or "PermissionDenied") Settle(Text(hook, "tool_use_id"), allowed: name != "PermissionDenied", output);
+        else if (name is "PostToolUse" or "PostToolUseFailure" or "PermissionDenied")
+            Settle(Text(hook, "tool_use_id"), allowed: name != "PermissionDenied", output, chosen: hook.TryGetProperty("tool_response", out var response) ? response : default);
         else if (name == "PermissionRequest" && question is not null)
         {
             var tool = Text(hook, "tool_name") ?? string.Empty;
@@ -208,7 +215,7 @@ internal sealed class ClaudeConversation
             }
             _questions.Add(asked);
             // The key that would send a message would now answer this instead.
-            if (_sending is { Entered: false } waiting) End(waiting.Pasted ? "uncertain" : "refused", waiting.Pasted ? "pasted_not_submitted" : "asking", output);
+            if (_sending is { } waiting && waiting.Withdraw(out var pasted)) End(pasted ? "uncertain" : "refused", pasted ? "pasted_not_submitted" : "asking", output);
         }
         // What a sub-agent does else is its own conversation: the rows are those of the main one.
         if (owner is null)
@@ -225,12 +232,12 @@ internal sealed class ClaudeConversation
                     if (!Busy) Withdraw(_unrecorded, output);
                     _ahead.Clear();
                     _outstanding++;
-                    if (_sending is { Enter: true, Entered: true } sent && Text(hook, "prompt") is { } taken && (Same(taken, sent.Text) || Same(Unwrapped(taken), sent.Text))) End(sent.Busy ? "queued" : "delivered", null, output);
+                    if (_sending is { Enter: true, Entered: true } sent && Text(hook, "prompt") is { } taken && (IsMessage(taken, sent.Text) || IsMessage(Unwrapped(taken), sent.Text))) End(sent.Busy ? "queued" : "delivered", null, output);
                     break;
                 case "Stop" or "StopFailure" or "Interrupt":
                     _outstanding = name == "Interrupt" ? 0 : Math.Max(0, _outstanding - 1);
                     // The turn that asked is over, however its questions were answered. An interruption ends its sub-agents too.
-                    foreach (var asked in _questions.Where(asked => name == "Interrupt" || asked.About.Owner is null).ToArray()) Settle(asked, "uncertain", "not_confirmed", output);
+                    foreach (var asked in _questions.Concat(_closed).Where(asked => name == "Interrupt" || asked.About.Owner is null).ToArray()) Settle(asked, "uncertain", "not_confirmed", output);
                     foreach (var ended in _calls.Where(call => name == "Interrupt" || call.Value.Owner is null).Select(static call => call.Key).ToArray()) _calls.Remove(ended);
                     Unwritten(output);
                     break;
@@ -302,15 +309,20 @@ internal sealed class ClaudeConversation
         => hook.TryGetProperty("tool_input", out var input) ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(input.GetRawText()))) : string.Empty;
 
     // A call ended, so the question about it is over. Whether the tool was allowed says whose answer Claude Code took;
-    // its transcript says so itself, and is read first.
-    private void Settle(string? call, bool? allowed, ClaudeOutput output, bool? byHook = null)
+    // its transcript says so itself, and is read first. For a choice, that it was answered does not say with what.
+    private void Settle(string? call, bool? allowed, ClaudeOutput output, bool? byHook = null, JsonElement chosen = default)
     {
         if (call is null) return;
         _calls.Remove(call);
-        if (_questions.Find(asked => asked.Call == call) is not { } over) return;
+        if ((_questions.Find(asked => asked.Call == call) ?? _closed.Find(asked => asked.Call == call)) is not { } over) return;
         if (over is { Answer: { } answer, Given: not null })
         {
-            var taken = byHook is { } named ? named && allowed == answer.Allows : allowed is { } known ? known == answer.Allows : (bool?)null;
+            bool? taken = allowed == answer.Allows;
+            if (byHook is { } named) taken = named && taken == true;
+            else if (allowed is null) taken = null;
+            else if (allowed == true && answer.Label is { } label) taken = Chosen(chosen) is { } said ? said == label : null;
+            // Something else may still say it.
+            if (taken is null && allowed == true && !over.Told) { Leave(over, output); return; }
             Settle(over, taken switch { true => "answered", false => "refused", null => "uncertain" }, taken switch { true => null, false => "answered_in_console", null => "not_confirmed" }, output);
         }
         else Settle(over, "refused", "answered_in_console", output);
@@ -319,28 +331,49 @@ internal sealed class ClaudeConversation
     // A question is over: its hook is let go, and an answer of Chat is told what came of it.
     private void Settle(Question question, string status, string? reason, ClaudeOutput output)
     {
-        if (!_questions.Remove(question)) return;
-        output.Settled.Add(question.Id);
+        if (!_closed.Remove(question))
+        {
+            if (!_questions.Remove(question)) return;
+            output.Settled.Add(question.Id);
+        }
         if (question is { Answer: { } answer, Told: false }) output.Results.Add((answer.Command, Outcome(status, reason)));
     }
 
+    // Console no longer asks, and nothing said yet whose answer was taken: there is nothing to press, and what comes of
+    // the answer is still waited for.
+    private void Leave(Question question, ClaudeOutput output)
+    {
+        if (!_questions.Remove(question)) return;
+        output.Settled.Add(question.Id);
+        if (!question.Told) _closed.Add(question);
+    }
+
+    // What a tool that asked one question says it was answered.
+    private static string? Chosen(JsonElement response)
+        => response.ValueKind == JsonValueKind.Object && response.TryGetProperty("answers", out var answers) && answers.ValueKind == JsonValueKind.Object
+            && answers.EnumerateObject().ToArray() is [{ Value.ValueKind: JsonValueKind.String } only] ? only.Value.GetString() : null;
+
     /// <summary>
     /// What a look at the terminal found. A question can end without a word (it was turned down in Console, or what
-    /// it allowed runs for long); Console then shows the editor of Claude Code in its place. Each question is over
-    /// after as many looks since it is asked, so one that is asked meanwhile stays.
+    /// it allowed runs for long); Console then shows the editor of Claude Code in its place. Only the question Console
+    /// asks can end so, and only once it was seen there: those behind it, and one that was not drawn yet, stay.
     /// </summary>
     /// <param name="editor">Whether the terminal shows the editor of Claude Code.</param>
     /// <param name="output">What the link then does.</param>
     internal void Looked(bool editor, ClaudeOutput output)
     {
         var before = Shown();
-        foreach (var question in _questions.ToArray())
+        if (_questions.Count > 0)
         {
-            question.Looks = editor ? question.Looks + 1 : 0;
-            if (question.Looks < (question.Given is not null ? LooksAfterAnswer : LooksWithoutQuestion)) continue;
-            // It stood in Console when the hook was given the answer, and it no longer does.
-            if (question.Given is not null) Settle(question, "answered", null, output);
-            else Settle(question, "refused", "answered_in_console", output);
+            var question = _questions[0];
+            question.Seen |= !editor;
+            question.Looks = editor && question.Seen ? question.Looks + 1 : 0;
+            // It no longer stands in Console. The user can have been faster there than the answer of Chat.
+            if (question.Looks >= (question.Given is not null ? LooksAfterAnswer : LooksWithoutQuestion))
+            {
+                if (question.Given is not null) Leave(question, output);
+                else Settle(question, "refused", "answered_in_console", output);
+            }
         }
         if (_open && before != Shown()) State(output);
     }
@@ -369,7 +402,7 @@ internal sealed class ClaudeConversation
                 : (new JsonObject { ["id"] = question, ["kind"] = "choice", ["title"] = heading, ["text"] = asked, ["options"] = Options(labels, descriptions) }, input.GetRawText(), labels);
         }
         // A plan to approve has its own screen, with more than yes and no; an action Chat cannot show whole is approved where it can be read.
-        return tool is "ExitPlanMode" or "" || Whole(input) is not { } text ? (null, null, [])
+        return tool is "ExitPlanMode" or "" || Whole(input, "command") is not { } text ? (null, null, [])
             : (new JsonObject { ["id"] = question, ["kind"] = "permission", ["title"] = tool, ["text"] = text }, null, []);
     }
 
@@ -389,17 +422,19 @@ internal sealed class ClaudeConversation
     /// that no value looks like another field. Null when there is nothing, too much to show whole, or something that
     /// cannot be seen: two calls that are shown alike are alike.
     /// </summary>
-    internal static string? Whole(JsonElement input)
+    /// <param name="input">What the tool is given.</param>
+    /// <param name="shell">The one name an agent gives the command of its shell: only that field goes without its name.</param>
+    internal static string? Whole(JsonElement input, string shell)
     {
         if (input.ValueKind != JsonValueKind.Object) return null;
-        static bool IsCommand(JsonProperty field) => field.Value.ValueKind == JsonValueKind.String && (field.Name.Equals("command", StringComparison.OrdinalIgnoreCase) || field.Name.Equals("commandLine", StringComparison.OrdinalIgnoreCase));
+        bool IsCommand(JsonProperty field) => field.Value.ValueKind == JsonValueKind.String && field.Name == shell;
         var text = new StringBuilder();
-        foreach (var field in input.EnumerateObject().OrderBy(static field => IsCommand(field) ? 0 : 1))
+        foreach (var field in input.EnumerateObject().OrderBy(field => IsCommand(field) ? 0 : 1))
         {
-            // More than one field of a call can have such a name: the dollar is of the first.
+            // A field can be given twice: the dollar is of the first.
             var command = text.Length == 0 && IsCommand(field);
             var value = field.Value.ValueKind == JsonValueKind.String ? field.Value.GetString()! : field.Value.GetRawText();
-            if (text.Length + value.Length > TerminalAgent.MaximumQuestionText || value.Any(Hidden) || !field.Name.All(static letter => char.IsAsciiLetterOrDigit(letter) || letter is '_' or '-' or '.')) return null;
+            if (text.Length + value.Length > TerminalAgent.MaximumQuestionText || value.Any(TerminalAgent.Hidden) || !field.Name.All(static letter => char.IsAsciiLetterOrDigit(letter) || letter is '_' or '-' or '.')) return null;
             var plain = field.Value.ValueKind == JsonValueKind.String && !command;
             // A text that reads as a number, a list or nothing is told from one by its quotes.
             if (plain && (value.Length == 0 || value != value.Trim() || value[0] is '"' or '{' or '[' or '-' || char.IsAsciiDigit(value[0]) || value is "true" or "false" or "null")) value = "\"" + value + "\"";
@@ -408,10 +443,6 @@ internal sealed class ClaudeConversation
         }
         return text.Length == 0 || text.Length > TerminalAgent.MaximumQuestionText || text.ToString().Trim() == "$" ? null : text.ToString();
     }
-
-    // What draws nothing, or changes the order in which the rest is read.
-    private static bool Hidden(char letter)
-        => (char.IsControl(letter) && letter is not ('\n' or '\t')) || (char.IsWhiteSpace(letter) && letter is not (' ' or '\n' or '\t')) || char.GetUnicodeCategory(letter) == System.Globalization.UnicodeCategory.Format;
 
     /// <summary>A request the link held was let go without an answer: Claude Code no longer waits for it.</summary>
     internal void Answered(string question, ClaudeOutput output)
@@ -484,14 +515,14 @@ internal sealed class ClaudeConversation
             return;
         }
         if (Text(command, "type") != "send") { output.Results.Add((id, new JsonObject { ["status"] = "unavailable" })); return; }
-        var text = Text(command, "text") ?? string.Empty;
+        if (TypedMessage.Plain(Text(command, "text") ?? string.Empty) is not { } text) { output.Results.Add((id, Refused("control_characters"))); return; }
         if (text.Trim().Length == 0) { output.Results.Add((id, Refused("empty"))); return; }
         if (_questions.Count > 0) { output.Results.Add((id, Refused("asking"))); return; }
         if (_sending is not null) { output.Results.Add((id, Refused("busy"))); return; }
         // Without it, the lines of a message would be typed, and each would be sent on its own.
         if (!pastes) { output.Results.Add((id, Refused("not_ready"))); return; }
         // A command of the interface (its menus, its settings) runs in Console: it is put there, not sent.
-        output.Typed = _sending = new TypedMessage(id, text, enter: CommandOf(text) is not { } named || commands.Contains(named), Busy, _milliseconds());
+        output.Typed = _sending = new TypedMessage(id, text, enter: CommandOf(text) is not { } named || commands.Contains(named), Busy, _milliseconds);
     }
 
     // The answer the user chose in Chat is what the hook of the question is answered with. Claude Code then closes
@@ -500,18 +531,20 @@ internal sealed class ClaudeConversation
     {
         if (_questions.Count == 0 || _questions[0].Id != question || _questions[0] is not { Shown: { } shown, Answer: null }) { output.Results.Add((command, Refused("not_asked"))); return; }
         JsonObject decision;
+        string? label = null;
         if (_questions[0].Input is { } given)
         {
             if (OptionAt(answer, _questions[0].Labels.Count) is var chosen && chosen < 0) { output.Results.Add((command, Refused("invalid"))); return; }
             if (JsonNode.Parse(given) is not JsonObject input) { output.Results.Add((command, Refused("unreadable"))); return; }
-            input["answers"] = new JsonObject { [shown["text"]!.GetValue<string>()] = _questions[0].Labels[chosen] };
+            label = _questions[0].Labels[chosen];
+            input["answers"] = new JsonObject { [shown["text"]!.GetValue<string>()] = label };
             decision = new JsonObject { ["behavior"] = "allow", ["updatedInput"] = input };
         }
         else if (answer == "allow") decision = new JsonObject { ["behavior"] = "allow" };
         else if (answer == "deny") decision = new JsonObject { ["behavior"] = "deny", ["message"] = Denial };
         else { output.Results.Add((command, Refused("invalid"))); return; }
         // One answer: from here on Chat has nothing to press for it, whatever becomes of it.
-        (_questions[0].Answer, _questions[0].Looks) = ((command, answer != "deny"), 0);
+        (_questions[0].Answer, _questions[0].Looks) = ((command, answer != "deny", label), 0);
         output.Decisions.Add((question, decision));
         State(output);
     }
@@ -520,13 +553,18 @@ internal sealed class ClaudeConversation
     internal bool Sends(string command) => _sending?.Command == command;
 
     /// <summary>Enter was pressed after the message on its way.</summary>
-    internal void Entered() => _sending?.Press(_milliseconds());
+    internal void Entered()
+    {
+        _sending?.ClaimPaste();
+        _sending?.ClaimEnter();
+    }
 
     /// <summary>What came of the message on its way.</summary>
     internal void End(string status, string? reason, ClaudeOutput output)
     {
         if (_sending is not { } sent) return;
         _sending = null;
+        sent.Finish();
         output.Results.Add((sent.Command, Outcome(status, reason)));
     }
 
@@ -542,26 +580,37 @@ internal sealed class ClaudeConversation
     {
         // Enter was pressed, and nobody knows whether it sent the text.
         if (_sending?.IsLate(_milliseconds()) == true) End("uncertain", "not_confirmed", output);
-        // The hook was given an answer, and the question still stands in Console: it is answered there.
-        foreach (var question in _questions)
+        // The hook was given an answer, and nothing said what came of it: the question still stands in Console, or the
+        // tool runs for long.
+        foreach (var question in _questions.Concat(_closed).ToArray())
         {
             if (question is not { Answer: { } answer, Given: { } given, Told: false } || _milliseconds() - given <= TypedMessage.Patience) continue;
-            output.Results.Add((answer.Command, Outcome("uncertain", "not_confirmed")));
+            output.Results.Add((answer.Command, Outcome("uncertain", _closed.Remove(question) ? "not_reported" : "not_confirmed")));
             question.Told = true;
         }
     }
 
-    /// <summary>The name of the command a message is, when it is one: a slash, a name, and what follows.</summary>
+    /// <summary>
+    /// The name of the command a message is, when it is one: a slash, a name, and what follows, on the same line or on
+    /// others. Claude Code runs <c>/clear</c> also when a line of text follows it.
+    /// </summary>
     internal static string? CommandOf(string text)
     {
-        var line = text.Trim();
-        if (line.Length < 2 || line[0] != '/' || line.Contains('\n', StringComparison.Ordinal)) return null;
-        var end = line.IndexOf(' ', StringComparison.Ordinal);
+        // What is not seen before a slash can be left out by the agent.
+        var start = 0;
+        while (start < text.Length && (char.IsWhiteSpace(text[start]) || TerminalAgent.Hidden(text[start]))) start++;
+        var line = text[start..].TrimEnd();
+        if (line.Length < 2 || line[0] != '/') return null;
+        var end = line.IndexOfAny([' ', '\n', '\t']);
         var name = end < 0 ? line[1..] : line[1..end];
         return name.Length > 0 && name.All(static letter => char.IsLetterOrDigit(letter) || letter is '-' or '_' or ':' or '.') ? name : null;
     }
 
-    /// <summary>Whether two texts are the same message, whatever became of its blanks and its line ends on the way.</summary>
+    /// <summary>Whether what an agent says it was told is a message: the same text, but for its line ends and the blanks around it.</summary>
+    internal static bool IsMessage(string said, string message)
+        => said.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').AsSpan().Trim().SequenceEqual(message.AsSpan().Trim());
+
+    /// <summary>Whether two texts read the same, whatever their blanks and their line ends.</summary>
     internal static bool Same(string left, string right) => Solid(left) == Solid(right);
 
     private static string Solid(string text) => string.Concat(text.Where(static letter => !char.IsWhiteSpace(letter) && !char.IsControl(letter)));
@@ -640,8 +689,12 @@ internal sealed class ClaudeConversation
     private void Close(ClaudeOutput output, string reason)
     {
         // The conversation changed while the message was on its way: nobody knows which one took it.
-        if (_sending is { } sent) End(sent.Pasted ? "uncertain" : "refused", sent.Pasted ? "changed" : "stale", output);
-        foreach (var question in _questions.ToArray()) Settle(question, question.Given is null ? "refused" : "uncertain", question.Given is null ? "stale" : "changed", output);
+        if (_sending is { } sent)
+        {
+            var pasted = sent.Finish();
+            End(pasted ? "uncertain" : "refused", pasted ? "changed" : "stale", output);
+        }
+        foreach (var question in _questions.Concat(_closed).ToArray()) Settle(question, question.Given is null ? "refused" : "uncertain", question.Given is null ? "stale" : "changed", output);
         if (_open) Emit(output, "closing", new JsonObject { ["reason"] = reason });
         _open = false;
         _outstanding = 0;
@@ -757,7 +810,7 @@ internal sealed class ClaudeConversation
     {
         var decided = line.TryGetProperty("permissionDecision", out var decision) ? decision : default;
         var allowed = Text(decided, "decision") is { } word ? word == "accept" : !failed ? true : result == Denial ? false : (bool?)null;
-        Settle(call, allowed, output, Text(decided, "source") is { } source ? source == "hook" : null);
+        Settle(call, allowed, output, Text(decided, "source") is { } source ? source == "hook" : null, line.TryGetProperty("toolUseResult", out var told) ? told : default);
     }
 
     private static JsonObject Entry(string id, string role, string text, string? timestamp)

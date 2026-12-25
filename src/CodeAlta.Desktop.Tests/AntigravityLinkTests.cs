@@ -127,11 +127,14 @@ public sealed class AntigravityLinkTests
 
         public void Log(string line) => File.AppendAllText(Path.Combine(Private, AntigravityLink.LogName), line + "\n");
 
+        /// <summary>The program says where its server listens.</summary>
+        public void Listen() => Log($"I server.go:1863] Language server listening on random port at {_port} for HTTP");
+
         /// <summary>The program starts with its server, and shows a conversation.</summary>
         public async Task Serve(string steps = "")
         {
             Editor();
-            Log($"I server.go:1863] Language server listening on random port at {_port} for HTTP");
+            Listen();
             Tell("idle");
             Log($"I conversation_manager.go:2297] Streaming conversation {First}");
             Frames.Add(Update(steps));
@@ -286,7 +289,8 @@ public sealed class AntigravityLinkTests
         };
         static string Said(string text) => "{\"type\":\"CORTEX_STEP_TYPE_USER_INPUT\",\"status\":\"CORTEX_STEP_STATUS_DONE\",\"userInput\":{\"userResponse\":\"" + text + "\"}}";
         await fixture.Serve(Said("in time"));
-        fixture.Frames.Add(Fixture.Update(Said("too late")));
+        // It has a step that is nowhere else: told to the conversation, it would be a row.
+        fixture.Frames.Add(Fixture.Update(Said("in time") + "," + Said("too late")));
         await held.Task.WithinAsync(TestTime.Seconds(30));
         // Console shows another conversation, then this one again: the update that waits names the one that is shown.
         foreach (var (shown, streams) in new[] { (second, 2), (First, 3) })
@@ -330,6 +334,9 @@ public sealed class AntigravityLinkTests
     [DataRow("")]
     [DataRow("{\"version\":")]
     [DataRow("[]")]
+    [DataRow("{}")]
+    [DataRow("{\"version\":\"9.9.9\",\"agent_state\":\"idle\"}")]
+    [DataRow("{\"version\":\"9.9.9\",\"agent_state\":\"idle\",\"conversation_id\":7}")]
     [DataRow(null)]
     public async Task AStateThatCannotBeReadIsForgottenAfterAWhileAndNotAtOnce(string? content)
     {
@@ -443,7 +450,7 @@ public sealed class AntigravityLinkTests
         await WaitFor(() => fixture.Program.Typed[start..] == "\u001b[200~Said first\u001b[201~");
         fixture.Editor("Said first");
         await WaitFor(() => fixture.Program.Typed.EndsWith('\r'));
-        File.WriteAllText(fixture.Transcript, "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\nSaid first\\n</USER_REQUEST>\"}\n");
+        File.WriteAllText(fixture.Transcript, Recorded(0, "Said first", DateTime.UtcNow));
         Assert.AreEqual("delivered", (await opening.WithinAsync(TestTime.Seconds(60))).Status);
         Assert.AreEqual(("Said first", generation), (fixture.Agent.Read(0).Rows.Single().Text, fixture.Agent.State().Generation));
         fixture.Editor();
@@ -451,6 +458,60 @@ public sealed class AntigravityLinkTests
         File.Delete(Path.Combine(fixture.Private, AntigravityLink.StateName));
         await WaitFor(() => fixture.Agent.State().State == "changing");
         Assert.AreEqual("refused", (await fixture.Agent.SendAsync(generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
+    }
+
+    private static string Recorded(int index, string text, DateTime at)
+        => "{\"step_index\":" + index + ",\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"" + at.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture) + "\",\"content\":\"<USER_REQUEST>\\n" + text + "\\n</USER_REQUEST>\"}\n";
+
+    [TestMethod]
+    public async Task ARecordThatIsThereLateIsNotOfAConversationThatJustStarted()
+    {
+        await using var fixture = new Fixture();
+        fixture.Editor();
+        fixture.Tell("idle", First, version: "9.9.9");
+        await WaitFor(() => fixture.Agent.State() is { Consistent: true, Limited: true, SessionId: First });
+        var generation = fixture.Agent.State().Generation;
+        var sending = fixture.Agent.SendAsync(generation, "old");
+        await WaitFor(() => fixture.Program.Typed == "\u001b[200~old\u001b[201~");
+        fixture.Editor("old");
+        await WaitFor(() => fixture.Program.Typed.EndsWith('\r'));
+        // The conversation was resumed: the same words are in it from long ago.
+        File.WriteAllText(fixture.Transcript, Recorded(0, "old", new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)));
+        Assert.AreEqual("uncertain", (await sending.WithinAsync(TestTime.Seconds(60))).Status);
+        await WaitFor(() => fixture.Agent.State() is { Consistent: true } state && state.Generation != generation && fixture.Agent.Read(0).Rows.Length == 1);
+        // Its record is gone: it is not a conversation in which nothing was said.
+        File.Delete(fixture.Transcript);
+        await WaitFor(() => !fixture.Agent.State().Consistent);
+        await Task.Delay(AntigravityLink.LogPace * 4);
+        Assert.IsFalse(fixture.Agent.State().Consistent);
+        Assert.AreNotEqual("delivered", (await fixture.Agent.SendAsync(fixture.Agent.State().Generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
+        File.WriteAllText(fixture.Transcript, Recorded(0, "back", DateTime.UtcNow));
+        await WaitFor(() => fixture.Agent.State().Consistent && fixture.Agent.Read(0).Rows.Single().Text == "back");
+    }
+
+    [TestMethod]
+    [DataRow(true, DisplayName = "Another conversation than the one of the server")]
+    [DataRow(false, DisplayName = "One the log never named")]
+    public async Task NothingIsSentFromTheFirstSignThatConsoleShowsAnotherConversation(bool served)
+    {
+        const string second = "22222222-2222-2222-2222-222222222222";
+        await using var fixture = new Fixture();
+        if (served) await fixture.Serve();
+        else
+        {
+            fixture.Editor();
+            fixture.Listen();
+            fixture.Tell("idle");
+            await WaitFor(() => fixture.Agent.State() is { Consistent: true, SessionId: null, State: "idle" });
+        }
+        var generation = fixture.Agent.State().Generation;
+        File.WriteAllText(fixture.Transcript, string.Empty);
+        fixture.Tell("idle", second);
+        await Task.Delay(AntigravityLink.LogPace * 3);
+        // It can be one that just changes: the conversation is not closed yet, and takes nothing.
+        Assert.AreEqual("refused", (await fixture.Agent.SendAsync(generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
+        Assert.AreEqual(string.Empty, fixture.Program.Typed);
+        await WaitFor(() => fixture.Agent.State() is { SessionId: second, Consistent: true, Limited: true });
     }
 
     [TestMethod]

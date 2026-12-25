@@ -223,16 +223,17 @@ internal sealed class TerminalAgent
     }
 
     /// <summary>Pastes a message in the empty editor of the agent, for an agent that takes what the user says nowhere else.</summary>
-    /// <param name="paste">What is written.</param>
+    /// <param name="message">The message.</param>
     /// <param name="prompt">How the prompt of the agent looks.</param>
     /// <param name="typed">Counts what was typed in the terminal, the paste included.</param>
     /// <returns>Null when it was written; why it was not otherwise.</returns>
-    internal string? Paste(string paste, AgentPrompt prompt, out long typed)
+    internal string? Paste(TypedMessage message, AgentPrompt prompt, out long typed)
     {
+        ArgumentNullException.ThrowIfNull(message);
         typed = 0;
         if (!ProcessIsTheSame()) return "terminal";
         AgentEditor? editor = null;
-        if (_terminal.WriteWhen(paste, null, screen => (editor = AgentEditor.Read(screen, prompt.Mark))?.IsEmpty(prompt) == true, out typed)) return null;
+        if (_terminal.WriteWhen(message.Paste, null, screen => (editor = AgentEditor.Read(screen, prompt.Mark))?.IsEmpty(prompt) == true, out typed, message.ClaimPaste)) return null;
         return editor is not null && !editor.IsEmpty(prompt) ? "editor_in_use" : "not_at_prompt";
     }
 
@@ -240,10 +241,11 @@ internal sealed class TerminalAgent
     /// <param name="key">The key; empty to only look.</param>
     /// <param name="ready">Whether the screen is the one the key is for.</param>
     /// <param name="typed">What <see cref="Paste"/> counted.</param>
-    internal AgentTyping Press(string key, Func<TerminalScreenText, bool> ready, long typed)
+    /// <param name="claim">Whether the key is still wanted, asked right before it is written; null when nothing calls it back.</param>
+    internal AgentTyping Press(string key, Func<TerminalScreenText, bool> ready, long typed, Func<bool>? claim = null)
     {
         if (!ProcessIsTheSame()) return AgentTyping.Interfered;
-        if (_terminal.WriteWhen(key, typed, ready, out var now)) return AgentTyping.Written;
+        if (_terminal.WriteWhen(key, typed, ready, out var now, claim)) return AgentTyping.Written;
         return now == typed ? AgentTyping.NotWritten : AgentTyping.Interfered;
     }
 
@@ -664,6 +666,8 @@ internal sealed class TerminalAgent
             return;
         }
         _loadAgain = false;
+        // Only what is recorded from here on can be missing in the answer.
+        foreach (var row in _rows) row.SinceLoad = false;
         var generation = _loadingGeneration = _generation;
         var epoch = _epoch;
         var task = EnqueueLocked(new JsonObject { ["type"] = "branch", ["epoch"] = epoch, ["count"] = MaximumLoadedRows });
@@ -922,9 +926,17 @@ internal sealed class TerminalAgent
         }
         var (title, text) = (Text(question, "title") ?? string.Empty, Text(question, "text") ?? string.Empty);
         var kind = Text(question, "kind") == "choice" ? "choice" : "permission";
+        // What cannot be seen would make two things look alike.
+        whole &= !title.Any(Hidden) && !text.Any(Hidden) && !options.Exists(static option => option.Label.Any(Hidden) || option.Description.Any(Hidden));
         return !whole || title.Length > MaximumOptionText || text.Length == 0 || text.Length > MaximumQuestionText || (kind == "choice" && options.Count == 0) ? null
             : new AgentQuestion(id, kind, title, text, options);
     }
+
+    /// <summary>Whether a letter draws nothing, or changes the order in which the rest is read.</summary>
+    internal static bool Hidden(char letter)
+        => (char.IsControl(letter) && letter is not ('\n' or '\t')) || (char.IsWhiteSpace(letter) && letter is not (' ' or '\n' or '\t')) || char.GetUnicodeCategory(letter) == System.Globalization.UnicodeCategory.Format
+            // Letters that are blank, and the first half of the tags no font draws.
+            || letter is '\u034F' or '\u115F' or '\u1160' or '\u3164' or '\uFFA0' or '\uDB40';
 
     private static string? ModelOf(JsonElement item)
         => item.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object ? Text(model, "id") : null;

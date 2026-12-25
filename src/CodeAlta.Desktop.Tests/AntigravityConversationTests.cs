@@ -68,6 +68,8 @@ public sealed class AntigravityConversationTests
 
         public AntigravityOutput Reopen() => Do(_conversation.Reopen);
 
+        public AntigravityOutput Doubted(bool doubted) => Do(output => _conversation.Doubted(doubted, output));
+
         public AntigravityOutput Covered(bool covered) => Do(output => _conversation.Covered(covered, output));
 
         public AntigravityOutput End(string status) => Do(output => _conversation.End(status, null, output));
@@ -258,17 +260,19 @@ public sealed class AntigravityConversationTests
     public void AMessageIsPastedThenDeliveredByItsStepOrQueuedWhileTheAgentWorks()
     {
         var reader = Open((0, User("Before")));
-        var sent = reader.Send("two\nlines\u001b[201~");
-        // Nothing of the message ends the paste or presses Enter early.
-        Assert.AreEqual(("\u001b[200~two\rlines[201~\u001b[201~", true), (sent.Typed!.Paste, sent.Typed.Enter));
+        // Nothing of a message ends the paste or presses a key, and nothing is left out of one.
+        foreach (var text in new[] { "two\nlines\u001b[201~", "\u0001/model" }) Assert.AreEqual("control_characters", Reason(reader.Send(text)));
+        var sent = reader.Send("two\nlines");
+        Assert.AreEqual(("\u001b[200~two\rlines\u001b[201~", true), (sent.Typed!.Paste, sent.Typed.Enter));
         Assert.AreEqual(0, sent.Results.Count);
         Assert.AreEqual("busy", Reason(reader.Send("another", id: "c2")));
         // The same words sent in Console before Enter was pressed here are not this message.
-        Assert.AreEqual(0, reader.Update("c1", false, (1, User("two\nlines[201~"))).Results.Count);
+        Assert.AreEqual(0, reader.Update("c1", false, (1, User("two\nlines"))).Results.Count);
         reader.Entered();
         // An earlier step with the same text is not this message.
-        Assert.AreEqual(0, reader.Update("c1", false, (0, User("two\nlines[201~"))).Results.Count);
-        var delivered = reader.Update("c1", true, (2, User("two\nlines[201~")));
+        Assert.AreEqual(0, reader.Update("c1", false, (0, User("two\nlines"))).Results.Count);
+        Assert.AreEqual(0, reader.Update("c1", false, (2, User("two lines"))).Results.Count, "other words");
+        var delivered = reader.Update("c1", true, (3, User("two\nlines")));
         Assert.AreEqual(("c1", "delivered"), (delivered.Results.Single().Command, Status(delivered)));
 
         // While it works, the interface keeps the message for later and shows no step: it says so in its list.
@@ -436,9 +440,62 @@ public sealed class AntigravityConversationTests
         Assert.IsNull(state["question"], "there is nothing to press for what may have been answered");
         foreach (var id in new[] { question, "s0-2" }) Assert.AreEqual(0, reader.Answer(id, "allow", id: "a2", epoch: 3).Interactions.Count + reader.Answer(id, "allow", id: "a2", epoch: 2).Interactions.Count);
 
+        // Nor when what the call is given is written in another way, once it waited no more, or after the step said nothing of it.
+        reader.Update("c1", true, (0, Tool("CORTEX_STEP_STATUS_RUNNING")));
+        var spaced = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), arguments: "{ \"WaitMsBeforeAsync\": 5000, \"CommandLine\": \"echo ok\" }"))).Events.Last();
+        Assert.IsTrue(spaced["asking"]!.GetValue<bool>());
+        Assert.IsNull(spaced["question"]);
+        // The step took an answer and asks the same again: that is another question.
+        var second = Tool(Waiting, interaction: Permission());
+        second["completedInteractions"] = new JsonArray(new JsonObject { ["response"] = new JsonObject() });
+        Assert.IsNotNull(reader.Update("c1", true, (0, second)).Events.Last()["question"]);
+
         // Another call in the same place is another question.
         var other = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"rm -r .\"}"))).Events.Last();
         Assert.IsNotNull(other["question"]);
+    }
+
+    [TestMethod]
+    public void AfterAsManyAnswersAsAreRememberedQuestionsAreConsoles()
+    {
+        var reader = Open();
+        JsonNode? question = null;
+        for (var number = 0; number <= AntigravityConversation.MaximumAnswers; number++)
+        {
+            question = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"echo " + number + "\"}"))).Events.Last()["question"];
+            if (question is null) break;
+            reader.Answer(question["id"]!.GetValue<string>(), "allow", id: "a" + number);
+            reader.Answered("a" + number, "uncertain");
+        }
+        Assert.IsNull(question, "one that is forgotten could be answered twice");
+    }
+
+    [TestMethod]
+    public void NothingIsSentOrAnsweredWhileTheProgramSaysThatItShowsSomethingElse()
+    {
+        var reader = Open((0, User("Before")));
+        reader.Send("hello");
+        Assert.AreEqual("changing", Reason(reader.Doubted(true)));
+        Assert.AreEqual("changing", Reason(reader.Send("hello", id: "c2")));
+        var question = reader.Update("c1", true, (1, Tool(Waiting, interaction: Permission()))).Events.Last()["question"]!["id"]!.GetValue<string>();
+        Assert.AreEqual("changing", Reason(reader.Answer(question, "allow")));
+        reader.Doubted(false);
+        Assert.AreEqual(1, reader.Answer(question, "allow").Interactions.Count);
+        reader.Doubted(true);
+        Assert.IsFalse(reader.Answers("a1"), "it did not leave yet");
+    }
+
+    [TestMethod]
+    public void WordsFromLongAgoInARecordThatIsFoundLateDeliverNothing()
+    {
+        var reader = new Reader { Now = DateTimeOffset.Parse("2026-12-25T08:50:01.900Z", System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeMilliseconds() };
+        reader.Told("idle");
+        reader.Lines(record: true);
+        reader.Send("hello");
+        reader.Entered();
+        Assert.AreEqual(0, reader.Lines(record: false, Request(0, "hello").Replace("2026-12-25T08:50:01Z", "2000-01-01T00:00:00Z", StringComparison.Ordinal)).Results.Count);
+        Assert.AreEqual(0, reader.Lines(record: false, Request(1, "hello").Replace("\"created_at\"", "\"other\"", StringComparison.Ordinal)).Results.Count, "it does not say when");
+        Assert.AreEqual("delivered", Status(reader.Lines(record: false, Request(2, "hello"))), "the times are of whole seconds");
     }
 
     [TestMethod]

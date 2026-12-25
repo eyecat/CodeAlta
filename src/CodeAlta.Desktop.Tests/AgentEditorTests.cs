@@ -13,7 +13,7 @@ public sealed class AgentEditorTests
     private const string Rule = "────────────────────────────────────────";
 
     // A screen with the cursor at a place of its rows.
-    private static TerminalScreenText Screen(int row, int column, params string[] rows) => new(["", " Agent v1", .. rows, "", ""], row + 2, column, false);
+    private static TerminalScreenText Screen(int row, int column, params string[] rows) => new(["", " Agent v1", .. rows, "", ""], row + 2, column, false, 40);
 
     private static readonly AgentPrompt Prompt = AntigravityLink.Prompt;
 
@@ -25,10 +25,10 @@ public sealed class AgentEditorTests
         var editor = AgentEditor.Read(Screen(1, 2, Rule, prompt, Rule, "  ? for shortcuts"), mark);
         Assert.IsTrue(editor!.IsEmpty(Prompt));
         // A terminal of a few rows ends right after the prompt.
-        Assert.IsTrue(AgentEditor.Read(new([" Agent v1", Rule, prompt], 2, 2, true), mark)!.IsEmpty(Prompt));
-        Assert.IsNull(AgentEditor.Read(new([" Agent v1", Rule, prompt, ""], 2, 2, true), mark), "with room below it, its rule is there");
-        Assert.IsNull(AgentEditor.Read(new([" Agent v1", Rule, "! "], 2, 2, true), mark));
-        Assert.IsNull(AgentEditor.Read(new([" Agent v1", prompt], 1, 2, true), mark), "a mark without its rule is a text like any other");
+        Assert.IsTrue(AgentEditor.Read(new([" Agent v1", Rule, prompt], 2, 2, true, 40), mark)!.IsEmpty(Prompt));
+        Assert.IsNull(AgentEditor.Read(new([" Agent v1", Rule, prompt, ""], 2, 2, true, 40), mark), "with room below it, its rule is there");
+        Assert.IsNull(AgentEditor.Read(new([" Agent v1", Rule, "! "], 2, 2, true, 40), mark));
+        Assert.IsNull(AgentEditor.Read(new([" Agent v1", prompt], 1, 2, true, 40), mark), "a mark without its rule is a text like any other");
         // The shell mode has the same place with another mark: what is typed there is run.
         Assert.IsNull(AgentEditor.Read(Screen(1, 2, Rule, "! ", Rule, "  ! for shell mode"), mark));
         Assert.IsNull(AgentEditor.Read(Screen(1, 9, Rule, "! echo hi", Rule), mark));
@@ -62,28 +62,59 @@ public sealed class AgentEditorTests
     [TestMethod]
     public void AMessageIsHeldOnlyWhenItIsExactlyWhatTheEditorShows()
     {
-        AgentEditor Shown(params string[] rows) => AgentEditor.Read(Screen(rows.Length, 5, [Rule, .. rows, Rule]), '>')!;
+        // The cursor is after the last letter, as it is after a paste, or where the test says.
+        static AgentEditor At(int column, params string[] rows) => AgentEditor.Read(Screen(rows.Length, column, [Rule, .. rows, Rule]), '>')!;
+        static AgentEditor Shown(params string[] rows) => At(Math.Max(2, rows[^1].Length), rows);
 
         Assert.IsTrue(Shown("> hello there").Holds("hello there"));
-        Assert.IsTrue(Shown("> a long line that the screen", "  cuts").Holds("a long line that the screen cuts"));
-        Assert.IsTrue(Shown("> abcdef", "  ghi").Holds("abcdefghi"), "a word that is longer than a row");
         Assert.IsTrue(Shown("> first", "", "  last").Holds("first\n\nlast"));
-        Assert.IsTrue(Shown("> wide 漢字 and 😀 end").Holds("wide 漢字 and 😀 end"));
+        Assert.IsTrue(Shown("> if x:", "      run()").Holds("if x:\n    run()"));
+        Assert.IsTrue(At(24, "> wide 漢字 and 😀 end").Holds("wide 漢字 and 😀 end") is false, "the cursor is not where the text ends");
+        Assert.IsTrue(At(22, "> wide 漢字 and 😀 end").Holds("wide 漢字 and 😀 end"));
+        // What a row of 40 columns has no room for is in the next one, without the blank between.
+        const string words = "word word word word word word word";
+        Assert.IsTrue(Shown("> " + words, "  word end").Holds(words + " word end"));
+        Assert.IsTrue(Shown("> " + new string('x', 37), "  xxx").Holds(new string('x', 40)), "a word that is longer than a row");
+        // Blanks at the end are where the cursor is.
+        Assert.IsTrue(At(9, "> hello").Holds("hello  "));
+        Assert.IsTrue(At(2, "> hello", "").Holds("hello\n"));
 
-        Assert.IsFalse(Shown("> a b").Holds("ab"), "a blank is a part of a text");
-        Assert.IsFalse(Shown("> a b").Holds("a  b"));
-        Assert.IsFalse(Shown("> rm -r a b").Holds("rm -r ab"));
-        Assert.IsFalse(Shown("> first last").Holds("first\nlast"));
-        Assert.IsFalse(Shown("> typed hello").Holds("hello"), "something was typed before it");
-        Assert.IsFalse(Shown("> hello typed").Holds("hello"), "something was typed after it");
-        Assert.IsFalse(Shown(">").Holds("hello"));
-        // Less than all of it: it is there, and what Enter would send cannot be read.
-        foreach (var part in new[] { "> [Pasted text #1 +20 lines]", "> last line" })
+        foreach (var (rows, message) in new (string[], string)[]
         {
-            Assert.IsFalse(Shown(part).Holds("first line\nlast line"));
-            Assert.IsTrue(Shown(part).HoldsPartOf("first line\nlast line"));
-        }
-        Assert.IsFalse(Shown("> [Pasted text #2 +20 lines]typed").HoldsPartOf("first line\nlast line"));
+            (["> a b"], "ab"), (["> a b"], "a  b"), (["> rm -r a b"], "rm -r ab"), (["> first last"], "first\nlast"), (["> typed hello"], "hello"), (["> hello typed"], "hello"), ([">"], "hello"),
+            // A row that ends with room left is another line, whatever goes on after it.
+            (["> a", "  b"], "a b"), (["> a", "      b"], "ab"), (["> " + new string('x', 20), "  xxx"], new string('x', 23)),
+            (["> a", "      b"], "a\nb"), (["> a", "  b"], "a\n    b"), (["> hello"], "hello\n"), (["> hello"], "hello  "), (["> hello", ""], "hello"),
+            (["> a\u00a0b"], "a b"), (["> a b"], "a\u00a0b"), (["> a    b"], "a\tb"), (["> a", "  b"], "a  \nb"),
+            (["> " + words, "  word"], words + "  word"),
+            // What a mark stands for is not to be read, also when the message looks like one.
+            (["> [Pasted text #1 +20 lines]"], "one\ntwo"), (["> [Pasted text #1 +20 lines]"], "[Pasted text #1 +20 lines]"),
+        }) Assert.IsFalse(Shown(rows).Holds(message), string.Join('|', rows) + " for " + message);
+        Assert.IsFalse(At(3, "> hello").Holds("hello"), "the cursor is in the text");
+
+        Assert.IsTrue(Shown("> [Pasted text #1 +20 lines]").IsPasteMark);
+        Assert.IsFalse(At(2, "> [Pasted text #1 +20 lines]").IsPasteMark);
+        Assert.IsFalse(Shown("> [Pasted text #2 +20 lines]typed").IsPasteMark);
+    }
+
+    [TestMethod]
+    public void AMessageThatHoldsAKeyIsNotSentWithoutIt()
+    {
+        Assert.AreEqual("one\ntwo\n\tthree", TypedMessage.Plain("one\r\ntwo\r\tthree"));
+        foreach (var text in new[] { "\u0001/model", "/mo\u0001del", "two\u001b[201~", "\u007f", "\u0085" }) Assert.IsNull(TypedMessage.Plain(text));
+        // What is not seen before a slash does not hide that a command follows.
+        Assert.AreEqual("model", ClaudeConversation.CommandOf("\ufeff\u200b/model"));
+    }
+
+    [TestMethod]
+    public void AMessageIsKeptByTheProgramOnlyWhenItsOwnListHasIt()
+    {
+        static TerminalScreenText Busy(params string[] above) => new([.. above, Rule, ">", Rule, "  Press up to edit queued messages"], above.Length + 1, 2, false, 40);
+        const string kept = "▸ a b (alt+m to send immediately)";
+        Assert.AreEqual(1, AntigravityLink.Kept(Busy("Generating...", kept), "a b"));
+        Assert.AreEqual(2, AntigravityLink.Kept(Busy("Generating...", kept, kept), "a b"));
+        Assert.AreEqual(0, AntigravityLink.Kept(Busy("Generating...", kept), "ab"), "another message");
+        Assert.AreEqual(0, AntigravityLink.Kept(Busy(kept, "Generating..."), "a b"), "words of the conversation");
     }
 
     // An agent in a terminal whose program is played by the test, and one message on its way.
@@ -97,6 +128,7 @@ public sealed class AgentEditorTests
             var profiles = new TerminalProfiles(static name => name == "SHELL" ? "/shell/sh" : null, static path => path == "/shell/sh", static () => [], static _ => [], windows: false, mac: false);
             _terminals = new DesktopTerminals("1.2.3", profiles, _ => Program, TimeProvider.System);
             Terminal = _terminals.Create(new TerminalRequest("project", null, _folder.FullName, null, null, false)).Terminal!;
+            Terminal.Resize(80, 24);
             Agent = new TerminalAgent(Terminal, new AntigravityTerminalAgentAdapter(), "0123456789abcdef", "secret", Program.ProcessId, TimeProvider.System, static _ => 1000);
         }
 
@@ -114,14 +146,14 @@ public sealed class AgentEditorTests
         public async Task<(string Status, string? Reason, bool Entered)> SendAsync(string text, bool enter, Func<Task> echo)
         {
             (string, string?)? ended = null;
-            var entered = false;
-            var message = new TypedMessage("c1", text, enter, false, 0);
-            var typing = TypedMessage.TypeAsync(message, Agent, Prompt, static step => { step(); return true; }, (status, reason) => ended = (status, reason), () => entered = true, null, static () => { }, CancellationToken.None);
+            var message = new TypedMessage("c1", text, enter, false, static () => 0);
+            var typing = TypedMessage.TypeAsync(message, Agent, Prompt, (status, reason) => ended = (status, reason), null, static () => { }, CancellationToken.None);
             await WaitFor(() => typing.IsCompleted || Program.Typed.Length > 0);
             if (!typing.IsCompleted) await echo();
             await typing.WithinAsync(TestTime.Seconds(30));
-            Assert.AreEqual(entered, Program.Typed.EndsWith('\r'), "Enter is told when it is written, and only then");
-            return (ended?.Item1 ?? "", ended?.Item2, entered);
+            if (message.Entered) await WaitFor(() => Program.Typed.EndsWith('\r'));
+            else Assert.IsFalse(Program.Typed.EndsWith('\r'), "Enter is told when it is written, and only then");
+            return (ended?.Item1 ?? "", ended?.Item2, message.Entered);
         }
 
         public async ValueTask DisposeAsync()
@@ -141,11 +173,15 @@ public sealed class AgentEditorTests
         }
     }
 
+    private const string FullRow = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+
     [TestMethod]
     [DataRow("hello there", "> hello there", 13, "", null, true, DisplayName = "The message and nothing else")]
-    [DataRow("a long line that is cut", "> a long line\n  that is cut", 13, "", null, true, DisplayName = "A message on two rows")]
+    [DataRow(FullRow + " tail end", "> " + FullRow + "\n  tail end", 10, "", null, true, DisplayName = "A message on two rows")]
+    [DataRow("a long line that is cut", "> a long line\n  that is cut", 13, "uncertain", "pasted_not_submitted", false, DisplayName = "A line that ends where it had room")]
+    [DataRow("if x:\n    run()", "> if x:\n  run()", 7, "uncertain", "pasted_not_submitted", false, DisplayName = "An indentation that is lost")]
     [DataRow("wide 漢字 end", "> wide 漢字 end", 15, "", null, true, DisplayName = "Wide letters")]
-    [DataRow("ab", "> a b", 5, "console", "not_whole", false, DisplayName = "A blank that is not of the message")]
+    [DataRow("ab", "> a b", 5, "uncertain", "pasted_not_submitted", false, DisplayName = "A blank that is not of the message")]
     [DataRow("one\ntwo", "> [Pasted text #1 +2 lines]", 27, "console", "not_whole", false, DisplayName = "A mark in place of a paste")]
     [DataRow("one\ntwo", "> [Pasted text #1 +2 lines]tail", 31, "uncertain", "pasted_not_submitted", false, DisplayName = "A mark with something beside it")]
     [DataRow("Consider 1. red 2. blue", "> 1. red\n  2. blue", 0, "uncertain", "pasted_not_submitted", false, DisplayName = "A question that took the place of the editor")]
@@ -174,16 +210,16 @@ public sealed class AgentEditorTests
             typing.Terminal.Resize(80, 3);
             await typing.ShowAsync(Rule + "\n>\n" + Rule, 1, 2);
             var came = await typing.SendAsync("/model", enter, () => typing.ShowAsync("  /model  Switch model\n  /effort  Set the effort\n> /model", 2, 8));
-            Assert.AreEqual(("console", enter ? "not_whole" : null, false), came);
+            Assert.AreEqual((enter ? "uncertain" : "console", enter ? "pasted_not_submitted" : null, false), came);
         }
         // Or all of the editor: the command chosen in it and the cursor say what is typed.
-        foreach (var (menu, column, enter, status) in new[] { ("  > /model  Switch model", 8, false, "console"), ("  > /model  Switch model", 8, true, "uncertain"), ("  > /model  Switch model", 6, false, "uncertain"), ("  > /models  List them", 8, false, "uncertain") })
+        foreach (var (menu, column, enter, status) in new[] { ("  > /model  Switch model", 8, false, "console"), ("  > /model  Switch model", 8, true, "uncertain"), ("  > /model  Switch model", 6, false, "uncertain"), ("  > /models  List them", 8, false, "uncertain"), ("  > /model  Switch model\n> /modeltyped", 8, false, "uncertain") })
         {
             await using var typing = new Typing();
             typing.Terminal.Resize(80, 3);
             await typing.ShowAsync(Rule + "\n>\n" + Rule, 1, 2);
-            var came = await typing.SendAsync("/model", enter, () => typing.ShowAsync("\n" + menu + "\n    /effort  Set the effort", 2, column));
-            Assert.AreEqual((status, status == "console" ? null : "pasted_not_submitted", false), came, menu + column + enter);
+            var came = await typing.SendAsync("/model", enter, () => typing.ShowAsync((menu.Contains('\n') ? "" : "\n") + menu + "\n    /effort  Set the effort", 2, column));
+            Assert.AreEqual((status, status == "console" ? "menu" : "pasted_not_submitted", false), came, menu + column + enter);
         }
     }
 
@@ -205,7 +241,37 @@ public sealed class AgentEditorTests
         var asked = 0;
         Assert.IsFalse(typing.Terminal.WriteWhen("x", null, _ => asked++ == 0, out var typed));
         Assert.AreEqual((2, string.Empty), (asked, typing.Program.Typed));
+        // The program writes while its screen is looked at for the last time: what was looked at is not what it shows.
+        asked = 0;
+        Assert.IsFalse(typing.Terminal.WriteWhen("x", null, _ =>
+        {
+            if (++asked < 2) return true;
+            typing.Program.Show("!");
+            Thread.Sleep(TestTime.Milliseconds(300));
+            return true;
+        }, out typed));
+        Assert.AreEqual((2, string.Empty), (asked, typing.Program.Typed));
+        await WaitFor(() => typing.Terminal.ReadScreen().Rows.Any(static row => row.Contains('!', StringComparison.Ordinal)));
+        // Half of a sequence is on its way to the screen.
+        typing.Program.Show("\u001b[");
+        await WaitFor(() => !typing.Terminal.WriteWhen(string.Empty, typed, static _ => true, out _));
+        typing.Program.Show("m");
+        await WaitFor(() => typing.Terminal.WriteWhen(string.Empty, typed, static _ => true, out _));
+        // Whoever sends it no longer wants it: a question came after it was queued.
+        foreach (var pasted in new[] { false, true })
+        {
+            var message = new TypedMessage("c1", "hello", true, false, static () => 0);
+            if (pasted) Assert.IsTrue(message.ClaimPaste());
+            asked = 0;
+            Assert.IsFalse(typing.Terminal.WriteWhen("x", null, _ =>
+            {
+                if (++asked == 2) Assert.IsTrue(message.Withdraw(out var written) && written == pasted);
+                return true;
+            }, out typed, pasted ? message.ClaimEnter : message.ClaimPaste));
+            Assert.AreEqual((2, string.Empty, true, false), (asked, typing.Program.Typed, message.IsOver, message.Entered));
+        }
         Assert.IsTrue(typing.Terminal.WriteWhen("a", typed, static _ => true, out typed));
+        await WaitFor(() => typing.Program.Typed == "a");
 
         // The terminal answers the program by itself, tells the focus and where the mouse is: none of it is typed.
         typing.Program.Show("\u001b[6n");

@@ -41,8 +41,8 @@ internal sealed class CodexConversation
     internal const int MaximumRemembered = 512;
     /// <summary>The most requests of the host the app-server has not answered yet.</summary>
     internal const int MaximumOwn = 64;
-    /// <summary>How long, in milliseconds, an answer to a request of the host is waited for: longer than the host waits for its command.</summary>
-    internal const int OwnPatience = 30_000;
+    /// <summary>How long, in milliseconds, an answer to a request of the host is waited for: as long as the host waits for its command.</summary>
+    internal static readonly int OwnPatience = (int)TerminalAgent.CommandPatience.TotalMilliseconds;
     /// <summary>The most pages of turns read for one record.</summary>
     internal const int MaximumPages = 8;
     private const int MaximumText = 256 * 1024, MaximumToolText = 16 * 1024, MaximumId = 512;
@@ -144,7 +144,7 @@ internal sealed class CodexConversation
         var known = TryKey(message, "id", Broken ? new CodexOutput() : output, out var id);
         if (id is not null && method is null)
         {
-            Expire(output);
+            Expire();
             if (_own.Remove(id, out var own))
             {
                 JsonObject? result;
@@ -338,7 +338,7 @@ internal sealed class CodexConversation
         foreach (var (key, own) in _own.ToArray())
         {
             _own.Remove(key);
-            Late(key, output);
+            _late.Add(key);
             output.Results.Add((own.Command, Refused("stale")));
         }
     }
@@ -483,7 +483,7 @@ internal sealed class CodexConversation
             output.Results.Add((id, Refused("unavailable")));
             return;
         }
-        Expire(output);
+        Expire();
         if (output.Broken is not null)
         {
             Break(output);
@@ -587,7 +587,8 @@ internal sealed class CodexConversation
     // Everything asked for one command is waited for from the time the command was given.
     private void Ask(CodexOutput output, string command, string method, JsonObject parameters, Func<JsonElement, CodexOutput, JsonObject?> answer, long at)
     {
-        if (_own.Count >= MaximumOwn)
+        // An answer that comes late is kept from the interface too: there is room for each before it is asked.
+        if (_own.Count >= MaximumOwn || _own.Count + _late.Count >= MaximumRemembered)
         {
             output.Results.Add((command, new JsonObject { ["status"] = "failed", ["reason"] = "busy" }));
             return;
@@ -599,20 +600,13 @@ internal sealed class CodexConversation
 
     // A request the app-server did not answer in the time the host waits for its command is no longer waited for:
     // the host said what it knows of it, and a late answer changes nothing.
-    private void Expire(CodexOutput output)
+    private void Expire()
     {
         var now = _milliseconds();
         foreach (var (key, own) in _own.ToArray())
         {
-            if (now - own.At > OwnPatience && _own.Remove(key)) Late(key, output);
+            if (now - own.At > OwnPatience && _own.Remove(key)) _late.Add(key);
         }
-    }
-
-    // An answer that is forgotten would be passed on to the interface, which never asked.
-    private void Late(string key, CodexOutput output)
-    {
-        if (_late.Count < MaximumRemembered) _late.Add(key);
-        else output.Broken = "overflow";
     }
 
     private void Emit(CodexOutput output, string type, JsonObject body)

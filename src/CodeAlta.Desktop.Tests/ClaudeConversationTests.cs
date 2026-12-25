@@ -69,7 +69,7 @@ public sealed class ClaudeConversationTests
         /// <summary>The message on its way was pasted, and Enter was pressed when it is told so.</summary>
         public void Typed(ClaudeOutput sent, bool enter = true)
         {
-            sent.Typed!.Pasted = true;
+            Assert.IsTrue(sent.Typed!.ClaimPaste());
             if (enter) _conversation.Entered();
         }
 
@@ -164,6 +164,7 @@ public sealed class ClaudeConversationTests
     {
         var reader = new Reader();
         reader.Hook("SessionStart");
+        Assert.AreEqual("control_characters", Reason(reader.Send("\u0001/model")), "without it, it would be a command");
         var sent = reader.Send("Hello\nthere");
         Assert.AreEqual(0, sent.Results.Count, "nothing is known until Claude Code says so");
         Assert.AreEqual(("\u001b[200~Hello\rthere\u001b[201~", true), (sent.Typed!.Paste, sent.Typed.Enter));
@@ -261,6 +262,7 @@ public sealed class ClaudeConversationTests
         Assert.IsTrue(sub.Events.Single()["asking"]!.GetValue<bool>());
         Assert.IsNull(sub.Events.Single()["question"]);
         Assert.AreEqual(0, reader.Hook("Stop").Settled.Count);
+        reader.Looked(editor: false);
         Assert.AreEqual("q3", reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion).Settled.Single(), "its place shows the editor again");
         reader.Hook("PermissionRequest", Permission("four"), question: "q4");
         Assert.AreEqual("q4", reader.Hook("Interrupt").Settled.Single());
@@ -298,11 +300,13 @@ public sealed class ClaudeConversationTests
         var reader = new Reader();
         reader.Hook("SessionStart");
         reader.Ask("q1", "Bash", "{\"command\":\"one\"}");
-        Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion - 1).Settled.Count);
-        // Another one is asked just before the last look: it was not looked at yet.
         reader.Ask("q2", "Bash", "{\"command\":\"two\"}");
+        Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion * 3).Settled.Count, "Console did not show either yet");
+        reader.Looked(editor: false);
+        Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion - 1).Settled.Count);
         CollectionAssert.AreEqual(new[] { "q1" }, reader.Looked(editor: true).Settled);
-        // Console shows it in between: the looks count anew.
+        // The one behind it was not shown until then, and its looks count from when it is.
+        Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion * 3).Settled.Count);
         reader.Looked(editor: false);
         Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion - 1).Settled.Count);
         Assert.AreEqual("asking", Reason(reader.Send("Hello")));
@@ -345,17 +349,51 @@ public sealed class ClaudeConversationTests
         Assert.AreEqual(0, reader.Tick().Results.Count, "it is said once");
         Assert.AreEqual("asking", Reason(reader.Send("Hello")), "a message would answer what still stands there");
         // Claude Code was gone when it was given.
+        reader.Looked(editor: false);
         reader.Looked(editor: true, ClaudeConversation.LooksAfterAnswer);
         reader.Ask("q2", "Bash", "{\"command\":\"pwd\"}");
         reader.Answer("q2", "allow", id: "a2");
         var gone = reader.Given("q2", given: false);
         Assert.AreEqual(("uncertain", "not_taken"), (Status(gone), Reason(gone)));
-        // What it allowed runs for long: the question left the screen, and that says it was taken.
-        reader.Ask("q3", "Bash", "{\"command\":\"sleep 9\"}");
-        reader.Answer("q3", "allow", id: "a3");
-        reader.Given("q3");
-        Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksAfterAnswer - 1).Results.Count);
-        Assert.AreEqual("answered", Status(reader.Looked(editor: true)));
+    }
+
+    [TestMethod]
+    [DataRow("allow", null, "uncertain", "not_reported", DisplayName = "What it allowed runs for long")]
+    [DataRow("deny", null, "uncertain", "not_reported", DisplayName = "Nothing says that it was denied")]
+    [DataRow("allow", "accept", "answered", null, DisplayName = "It ran")]
+    [DataRow("deny", "accept", "refused", "answered_in_console", DisplayName = "The user was faster in Console")]
+    public void ThatAQuestionLeftConsoleDoesNotSayWhoseAnswerItTook(string answer, string? decision, string status, string? reason)
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Ask("q1", "Bash", "{\"command\":\"sleep 9\"}", call: "t1");
+        reader.Looked(editor: false);
+        reader.Answer("q1", answer);
+        reader.Given("q1");
+        var left = reader.Looked(editor: true, ClaudeConversation.LooksAfterAnswer);
+        Assert.AreEqual((0, 1, false), (left.Results.Count, left.Settled.Count, left.Events.Last()["asking"]!.GetValue<bool>()), "there is nothing to press, and nothing is known");
+        reader.Now += TypedMessage.Patience + 1;
+        var told = decision is null ? reader.Tick() : reader.Lines(Result("t1", failed: false, decision, answer == "allow" ? "hook" : "user_temporary"));
+        Assert.AreEqual((status, reason), (Status(told), Reason(told)));
+        Assert.AreEqual(0, reader.Tick().Results.Count + reader.Hook("Stop").Results.Count, "it is said once");
+    }
+
+    [TestMethod]
+    [DataRow("Blue", "answered", null)]
+    [DataRow("Red", "refused", "answered_in_console")]
+    [DataRow(null, null, null)]
+    public void AChoiceWasMadeInChatOnlyWhenItsToolSaysThatChoice(string? said, string? status, string? reason)
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Ask("q1", "AskUserQuestion", "{\"questions\":[{\"question\":\"Which color?\",\"options\":[{\"label\":\"Red\"},{\"label\":\"Blue\"}]}]}", call: "t1");
+        reader.Answer("q1", "o1");
+        reader.Given("q1");
+        var done = reader.Hook("PostToolUse", "\"tool_name\":\"AskUserQuestion\",\"tool_use_id\":\"t1\"" + (said is null ? "" : ",\"tool_response\":{\"answers\":{\"Which color?\":\"" + said + "\"}}"));
+        Assert.AreEqual("q1", done.Settled.Single());
+        if (status is not null) Assert.AreEqual((status, reason), (Status(done), Reason(done)));
+        // The transcript can still say it.
+        else Assert.AreEqual((0, "answered"), (done.Results.Count, Status(reader.Lines(Result("t1", failed: false, "accept")))));
     }
 
     [TestMethod]
@@ -412,6 +450,23 @@ public sealed class ClaudeConversationTests
         reader.Hook("SessionStart", "\"source\":\"resume\"", session: "s2");
         CollectionAssert.AreEqual(new[] { "open" }, Types(reader.Hook("SessionEnd", "\"reason\":\"resume\"")));
         Assert.AreEqual("/t/s2.jsonl", reader.Transcript);
+    }
+
+    [TestMethod]
+    public void AResumeThatWasNotTrueIsNotBelievedLaterEither()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Hook("SessionStart", "\"source\":\"clear\"", session: "s2");
+        // Told twice, it is as doubtful as told once.
+        reader.Hook("SessionStart", "\"source\":\"resume\"");
+        Assert.AreEqual(0, reader.Hook("SessionStart", "\"source\":\"resume\"").Events.Count);
+        Assert.IsNull(reader.Transcript);
+        reader.Hook("UserPromptSubmit", "\"prompt\":\"Hi\"", session: "s2");
+        Assert.AreEqual("/t/s2.jsonl", reader.Transcript);
+        // The other one went on, and ends later: that says nothing of the first.
+        CollectionAssert.AreEqual(new[] { "closing" }, Types(reader.Hook("SessionEnd", "\"reason\":\"clear\"", session: "s2")));
+        Assert.IsNull(reader.Transcript);
     }
 
     [TestMethod]
@@ -491,6 +546,7 @@ public sealed class ClaudeConversationTests
         // Two calls that are not the same are not shown the same.
         Assert.AreNotEqual(Text("{\"command\":\"echo hi\\ndescription: test\"}"), Text("{\"command\":\"echo hi\",\"description\":\"test\"}"));
         Assert.AreNotEqual(Text("{\"command\":\"a\",\"x\":\"true\"}"), Text("{\"command\":\"a\",\"x\":true}"));
+        Assert.AreNotEqual(Text("{\"command\":\"ls\"}"), Text("{\"commandLine\":\"ls\"}"));
         Assert.IsNull(Ask("{\"command\":\"ls \\u202egnp\"}", "Bash"), "a letter that turns the others around");
         Assert.AreEqual("file_path: /work/a\ncontent:\n  one\n  two", Ask("{\"file_path\":\"/work/a\",\"content\":\"one\\ntwo\"}")!["text"]!.GetValue<string>());
         Assert.AreEqual("$ ls\ndangerouslyDisableSandbox: true", Ask("{\"dangerouslyDisableSandbox\":true,\"command\":\"ls\"}", "Bash")!["text"]!.GetValue<string>());
@@ -543,6 +599,7 @@ public sealed class ClaudeConversationTests
 
         // Several questions at once, several answers to one, or a plan to approve: answered in Console only.
         reader.Given("q3");
+        reader.Looked(editor: false);
         reader.Looked(editor: true, ClaudeConversation.LooksAfterAnswer);
         foreach (var (tool, input) in new[] { ("AskUserQuestion", "{" + questions.Replace("\"multiSelect\":false", "\"multiSelect\":true") + "}"), ("AskUserQuestion", "{" + questions.Replace("Blue", "red ").Replace("Red", "red") + "}"), ("ExitPlanMode", "{\"plan\":\"p\"}") })
         {
@@ -564,6 +621,8 @@ public sealed class ClaudeConversationTests
         Assert.AreEqual(0, menu.Results.Count, "it is in Console once Console shows it");
         Assert.AreEqual(("/model", false), (menu.Typed!.Text, menu.Typed.Enter));
         reader.Do(static (conversation, output) => conversation.End("console", null, output));
+        Assert.IsFalse(reader.Send("/clear\nand more", id: "c5").Typed!.Enter);
+        reader.Do(static (conversation, output) => conversation.End("console", null, output));
         var template = reader.Send("/quokka penguin", id: "c2");
         Assert.AreEqual(("/quokka penguin", true), (template.Typed!.Text, template.Typed.Enter));
         reader.Typed(template);
@@ -572,7 +631,9 @@ public sealed class ClaudeConversationTests
         Assert.AreEqual("quokka", ClaudeConversation.CommandOf(" /quokka penguin "));
         Assert.AreEqual("plugin:run", ClaudeConversation.CommandOf("/plugin:run"));
         Assert.IsNull(ClaudeConversation.CommandOf("/usr/bin is a path"));
-        Assert.IsNull(ClaudeConversation.CommandOf("/quokka\nand more"), "several lines are a message");
+        // Claude Code runs a command whatever lines follow it.
+        Assert.AreEqual("clear", ClaudeConversation.CommandOf("/clear\nand more"));
+        Assert.IsNull(ClaudeConversation.CommandOf("and\n/clear"));
         Assert.IsNull(ClaudeConversation.CommandOf("no slash"));
     }
 

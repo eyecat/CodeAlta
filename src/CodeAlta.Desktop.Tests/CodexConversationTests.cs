@@ -347,6 +347,21 @@ public sealed class CodexConversationTests
         // Nothing is opened again, whatever the interface asks from here on.
         Assert.AreEqual(0, reader.Start("t2", id: 5).Events.Count);
 
+        // Answers that never come: each has room to be kept from the interface, and nothing more is asked without it.
+        var silent = new Reader();
+        silent.Start("t1");
+        var asked = new List<string>();
+        for (var refused = false; !refused && asked.Count <= CodexConversation.MaximumRemembered;)
+        {
+            silent.Now += CodexConversation.OwnPatience + 1;
+            var sent = silent.Command("{\"id\":\"k\",\"type\":\"send\",\"epoch\":1,\"text\":\"go\"}");
+            if (refused = sent.Requests.Count == 0) Assert.AreEqual("busy", Reason(sent));
+            else asked.Add(sent.Requests.Single()["id"]!.ToJsonString());
+        }
+        Assert.AreEqual(CodexConversation.MaximumRemembered, asked.Count);
+        silent.Now += CodexConversation.OwnPatience + 1;
+        foreach (var id in asked) silent.Server("{\"id\":" + id + ",\"result\":{}}", forwarded: false);
+
         // A request of the interface that uses an identifier of the host, or several messages in one.
         var reserved = new Reader();
         reserved.Start("t1");

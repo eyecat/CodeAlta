@@ -229,6 +229,8 @@ public sealed class TerminalAgentTests
         var generation = fixture.Agent.State().Generation;
         fixture.Emit("{\"type\":\"lost\",\"epoch\":1}");
         var first = await fixture.Take("branch");
+        // What was recorded before the second loss is in doubt as everything is.
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"old\",\"role\":\"user\",\"text\":\"obsolete\"},{\"id\":\"b\",\"role\":\"user\",\"text\":\"wrong\"}]}");
         fixture.Emit("{\"type\":\"lost\",\"epoch\":1}");
         fixture.Agent.Result((string)first["id"]!, Json("{\"status\":\"ok\",\"entries\":[{\"id\":\"a\",\"role\":\"user\",\"text\":\"before the second loss\"}]}"));
         var second = await fixture.Take("branch");
@@ -267,9 +269,15 @@ public sealed class TerminalAgentTests
     {
         using var fixture = new Fixture();
         await fixture.Open();
-        void Ask(string description) => fixture.Emit("{\"type\":\"state\",\"epoch\":1,\"asking\":true,\"question\":{\"id\":\"q\",\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[{\"id\":\"o0\",\"label\":\"Red\",\"description\":\"" + description + "\"}]}}");
+        void Ask(string description, string label = "Red") => fixture.Emit("{\"type\":\"state\",\"epoch\":1,\"asking\":true,\"question\":{\"id\":\"q\",\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[{\"id\":\"o0\",\"label\":\"" + label + "\",\"description\":\"" + description + "\"}]}}");
         Ask("warm");
         Assert.AreEqual(new AgentOption("o0", "Red", "warm"), fixture.Agent.State().Question!.Options.Single());
+        // A letter that draws nothing makes an answer look like another one.
+        foreach (var (description, label) in new[] { ("warm", "R\\u200Bed"), ("wa\\u202Erm", "Red"), ("warm", "Red\\u3164") })
+        {
+            Ask(description, label);
+            Assert.IsNull(fixture.Agent.State().Question, label);
+        }
         Ask(new string('x', TerminalAgent.MaximumOptionText + 1));
         Assert.IsTrue(fixture.Agent.State() is { State: "asking", Question: null });
     }

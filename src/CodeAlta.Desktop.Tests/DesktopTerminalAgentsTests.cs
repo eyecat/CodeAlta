@@ -460,7 +460,8 @@ public sealed class DesktopTerminalAgentsTests
         try
         {
             // The first hook is what starts the first reading, and nothing is read until the test says so.
-            link.Reading = () => going.Wait();
+            using var entered = new ManualResetEventSlim();
+            link.Reading = () => { entered.Set(); going.Wait(); };
             var agent = new TerminalAgent(terminal, new ClaudeTerminalAgentAdapter(), "0123456789abcdef", "secret", Environment.ProcessId, TimeProvider.System, static _ => 1000);
             link.Bind(agent);
             using var http = new HttpClient();
@@ -475,6 +476,7 @@ public sealed class DesktopTerminalAgentsTests
             Assert.AreEqual(HttpStatusCode.OK, await Hook("PreToolUse", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"tool_use_id\":\"t1\""));
             var asked = Hook("PermissionRequest", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}");
             await WaitFor(() => agent.State() is { State: "asking", Question.Text: "$ ls" });
+            Assert.IsTrue(entered.IsSet, "a file was being read all the while");
             Assert.IsFalse(asked.IsCompleted);
             await link.DisposeAsync().AsTask().WithinAsync(ClaudeLink.EndPatience * 2 + TestTime.Seconds(5));
             try { await asked; }
