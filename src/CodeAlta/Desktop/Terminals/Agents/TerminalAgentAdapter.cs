@@ -383,3 +383,91 @@ internal sealed class ClaudeTerminalAgentAdapter : TerminalAgentAdapter
         ];
     }
 }
+
+/// <summary>
+/// Antigravity CLI (<c>agy</c>). Its interface runs a server in its own process for the clients of its
+/// conversations: started with a credential of the host and a log of its own, it tells the host what its
+/// conversation is, which the link reads (<see cref="AntigravityLink"/>). That server is not documented, so nothing
+/// depends on it but Chat. A message of Chat is pasted in its terminal.
+/// </summary>
+internal sealed class AntigravityTerminalAgentAdapter : TerminalAgentAdapter
+{
+    /// <summary>The variable the program reads the credential of its server from.</summary>
+    internal const string TokenVariable = "ANTIGRAVITY_SERVER_CSRF_TOKEN";
+
+    /// <inheritdoc />
+    public override string Id => "antigravity";
+
+    /// <inheritdoc />
+    public override string Name => "Antigravity";
+
+    /// <inheritdoc />
+    public override IReadOnlyList<string> Executables => ["agy"];
+
+    /// <inheritdoc />
+    public override bool Links => true;
+
+    private static string? LogPath(AgentLaunch launch) => launch.Resources is null ? null : Path.Combine(launch.Resources, "agy-" + launch.Launch + ".log");
+
+    private static string StatePath(string log) => Path.ChangeExtension(log, ".state");
+
+    /// <inheritdoc />
+    public override ITerminalAgentRelay? Relay(AgentLaunch launch)
+    {
+        ArgumentNullException.ThrowIfNull(launch);
+        if (launch.Token is null || LogPath(launch) is not { } log) return null;
+        try { Directory.CreateDirectory(launch.Resources!); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
+        return AntigravityLink.Start(launch.Launch, launch.Folder, launch.Token, log, StatePath(log));
+    }
+
+    /// <inheritdoc />
+    public override TerminalProgram Launch(AgentLaunch launch)
+    {
+        ArgumentNullException.ThrowIfNull(launch);
+        var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var arguments = new List<string>();
+        // Without the link, the program starts as it would in any terminal: Console only.
+        if (launch.Token is not null && launch.LinkUrl is { } url && url.StartsWith("antigravity:", StringComparison.Ordinal) && LogPath(launch) is { } log)
+        {
+            // Both are what the program documents: a log of its own, and settings for this launch that are not saved.
+            arguments.AddRange(["--log-file", log, "--settings", AntigravityLink.Settings(StatePath(log))]);
+            environment[TokenVariable] = launch.Token;
+        }
+        return new TerminalProgram(launch.Executable, arguments, environment);
+    }
+
+    /// <inheritdoc />
+    public override IReadOnlyList<AgentCapability> Capabilities(AgentState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (state.State == "ended") return ConsoleOnly("ended");
+        if (!state.Linked)
+        {
+            var why = state.State == "starting" ? "starting" : "not_linked";
+            return [.. AgentCapabilities.All.Select(id => new AgentCapability(id, AgentCapabilities.TemporarilyUnavailable, why))];
+        }
+        var changing = state.State == "changing";
+        var asking = state.State == "asking";
+        // A version whose server was not run is read from what it documents, which tells less.
+        var documented = AntigravityLink.RouteOf(state.Launch) == AntigravityLink.Route.Documented;
+        AgentCapability Now(string id, string? blocked = null)
+            => changing ? new(id, AgentCapabilities.TemporarilyUnavailable, "changing") : blocked is not null ? new(id, AgentCapabilities.TemporarilyUnavailable, blocked) : new(id, AgentCapabilities.Supported);
+        AgentCapability Served(string id) => documented ? new(id, AgentCapabilities.Unavailable, "version") : Now(id);
+        return
+        [
+            Now(AgentCapabilities.History, state.Consistent || changing ? null : "loading"),
+            Served(AgentCapabilities.LiveText),
+            Now(AgentCapabilities.ToolEvents),
+            new(AgentCapabilities.Lifecycle, AgentCapabilities.Supported),
+            new(AgentCapabilities.Identity, AgentCapabilities.Supported),
+            Now(AgentCapabilities.Submit, asking ? "asking" : state.Consistent || changing ? null : "loading"),
+            Now(AgentCapabilities.BusyInput, asking ? "asking" : null),
+            // What the server lists for the conversation and the skills of the folder: the commands of the interface itself are listed nowhere.
+            Served(AgentCapabilities.Commands),
+            Served(AgentCapabilities.Skills),
+            documented ? new(AgentCapabilities.Approvals, AgentCapabilities.Unavailable, "version") : new(AgentCapabilities.Approvals, AgentCapabilities.Supported),
+            new(AgentCapabilities.Model, AgentCapabilities.Unknown),
+        ];
+    }
+}
