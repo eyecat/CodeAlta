@@ -191,6 +191,22 @@ You see what the agent types and can type yourself. A terminal an agent created 
   <figcaption class="small text-secondary mt-2">A session runs a command in a terminal it created, and reads the result.</figcaption>
 </figure>
 
+## A terminal agent as a chat
+
+CodeAlta Desktop can run a terminal coding agent, such as Pi, in a terminal and show the same running agent in two ways:
+
+- **Console** is the agent's own terminal interface, as in any terminal.
+- **Chat** shows its conversation as messages, with a box to write the next one.
+
+Start one with the agent button of a terminal's header, then pick the agent. The list has the agents CodeAlta finds on your `PATH`. Switch with **Console** and **Chat** in the header at any time, also while the agent answers: nothing restarts, and the answer goes on in the other view.
+
+- A message sent from Chat while the agent works is taken after what it does now.
+- Type `/` in Chat to choose among the commands, prompt templates and skills the running agent lists. A command that opens a screen of the agent, such as its settings, is put in its Console for you to run there.
+- When the agent asks a question in its Console, Chat says so and waits.
+- A draft written for a conversation the agent has left (a new or resumed session) is kept and not sent until you choose **Send it here**.
+
+An agent you start yourself from a shell prompt has its Console only.
+
 ## External editor
 
 To work on a folder in another editor, **Settings > General > External editor** chooses the editor that **Open in…** and `/external_editor` start.

@@ -189,7 +189,7 @@ a fixed set of channel methods, counted against a budget by `RpcChannelBudgetTes
 and the count are written: a new channel takes room from it and is counted there. The answer of a side question
 streams on the channel of its panel, one at a time per session; a shell command of the prompt streams on a channel of
 its own while it runs, four at most per session; a measurement of the disk usage and a clean of build output each hold
-one while they run. What a plugin canvas calls (`alta.rpc`) rides the single `canvases.watch` channel with a run-time
+one while they run; the Chat view of an agent in a terminal holds one (`terminalAgents.watch`) while a pane shows it. What a plugin canvas calls (`alta.rpc`) rides the single `canvases.watch` channel with a run-time
 NeoAstra host per instance ([plugins](plugins.md), "The carrier of `alta.rpc`"). The tab of an artifact is no canvas
 of a plugin: the one thing the host pushes to it, "show this artifact", has a channel of its own, `artifacts.watch`,
 routed per window; its live reload is a question of the tab, not a push ([artifacts](artifacts.md)). The open channels stay
@@ -387,6 +387,18 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   on NeoAstra answering the bridge from the top-level page only ([mcp](mcp.md), "MCP Apps").
 - **Plugin HTML and script** run in the page through `pluginScript/` and the lent libraries, under the page's policy
   ([plugins](plugins.md)).
+- **Agents in terminals** (`Desktop/Terminals/Agents`). A terminal coding agent started as the program of a terminal
+  reports its conversation to the host and takes messages from it, so the page can show the same process as a Chat
+  beside its Console. The terminal owns the process; the view shown is a preference of the page that neither the
+  host nor the agent is told. The agent calls the host, never the reverse: a loopback-only HTTP endpoint
+  (`DesktopTerminalAgents`), opened with the first agent. Each launch has a single-use token in the environment of
+  its program, exchanged once for a secret by the process the host started (its number and start time are
+  checked); every later request carries that secret and names its launch. What an agent says is data: events are
+  numbered and applied once, a gap makes the host read the record again from the agent, and each row is bounded.
+  A message from the page names the conversation it was written for (launch and generation) and is checked by the
+  host and again by the agent where it is delivered; a conversation that changed refuses it. What an agent can do
+  is stated per capability by its adapter (`TerminalAgentAdapter`), and the page offers only what is supported: an
+  agent with no adapter, or started from a shell prompt, has its Console only.
 
 ## The MCP server and the UI tools
 
