@@ -253,13 +253,13 @@ in Console.
 ## Capability matrix (researched 2026-12-24)
 
 What each agent can give through a mechanism it supports, for a process started as the program of a terminal. Evidence:
-**R** run on the real CLI here, **S** read in its source, **D** its documentation only. Pi is the only adapter built: its row was run end to end
-in the developer instance where it says R. Every other row is a plan until its adapter passes the acceptance scenario.
+**R** run on the real CLI here, **S** read in its source, **D** its documentation only. Pi and Oh My Pi are the adapters built: their rows were run end to end
+in the developer instance where they say R. Every other row is a plan until its adapter passes the acceptance scenario.
 
 | Agent (version) | History | Live text | Tool events | Lifecycle | Identity | Submit | While busy | Commands | Skills | Approvals |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Pi 1.11.0 | yes, in process (R) | yes (R) | yes (D; no tool ran in the live scenario) | yes (R) | session, file, leaf (R) | in-process API (R) | waits for the answer and its tools (R) | full native list (R) | in the list, expanded when sent (R) | extension prompts only (D) |
-| Oh My Pi 19.8.14 | yes (S) | yes (S) | yes (S) | yes (S) | session, file, leaf (S) | in-process API (S) | steers by default, can queue (S) | native list, unproven (S) | yes (S) | yes, own events (S) |
+| Oh My Pi 19.8.14 | yes, in process (R) | yes (R) | yes (S; no tool ran in the live scenario) | yes (R) | session, file, leaf (R) | in-process API (R) | steers: taken after the current answer (R) | full native list (R) | in the list; run in Console, the API expands none (R) | own events, handled (S; none asked in the live scenario) |
 | Codex CLI 0.180.0 | yes, protocol (S) | yes, same server (S) | yes (S) | yes (S) | thread; switch by the TUI unknown | protocol (S) | Enter steers, Tab queues (S) | skills only; built-ins not listed (S) | yes (S) | yes (S) |
 | Grok Build 1.0.116 | yes (S) | leader mode only (S) | leader mode (S) | yes (S) | session; no branch id | leader mode (S) | queues; steer by setting (S) | server commands; pager-local ones not (D) | yes (S) | leader mode (S) |
 | Claude Code 2.1.358 | transcript, internal format (D) | by lines, not tokens (D) | yes (D) | yes (D) | session and source (D) | terminal only | queued to after the tool calls (D) | none for a live process | disk scopes only (D) | yes (D) |
@@ -271,11 +271,15 @@ in the developer instance where it says R. Every other row is a plan until its a
 
 Ordered by what can be built without leaving the invariants.
 
-- **Oh My Pi.** A second adapter with its own extension file (`omp -e`), not Pi's: the events differ
-  (`session_switch`, `session_before_branch`/`session_branch`, `session_clear`, `tool_approval_requested`/`_resolved`,
-  `plan_review_requested`), `sendUserMessage` steers by default while streaming and expands no template, and the
-  extension is bound again to every sub-agent, so it reports only when `ctx.agent.kind === "main"`. The command
-  observer is the same idea and has to be proven on a real `omp` before the picker is offered.
+- **Oh My Pi (built).** A second adapter, `OmpTerminalAgentAdapter`, on the same link file as Pi (`omp -e`): the
+  launch says which agent it is (`CODEALTA_AGENT_KIND`) and the file picks a dialect. What differs, checked on omp
+  19.8.14: a session is replaced in place (`session_switch`, `session_branch`, `session_clear`) without a new
+  `session_start`; a run ends with `agent_end`; a turn does not name its entry; approvals have their own events
+  (`tool_approval_requested`/`_resolved`, `plan_review_requested`/`_resolved`); the extension is bound again to every
+  sub-agent, so only `ctx.agent.kind === "main"` reports. `sendUserMessage` steers while the agent works and expands
+  no skill or template (the model would get the literal text), so every command of the list is put in the Console
+  editor instead of being sent. A skill run in Console is recorded as a `custom_message` attributed to the user:
+  Chat shows the text the user typed. The same autocomplete observer gives the native list (104 entries).
 - **Claude Code.** Hooks given per launch with `--settings`, of type `http`, post to the link: `SessionStart` (with
   its source), `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `MessageDisplay` (the
   answer by batches of completed lines). Recorded history from the transcript with `ClaudeCodeTranscriptReader`.
