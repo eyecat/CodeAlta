@@ -253,14 +253,14 @@ in Console.
 ## Capability matrix (researched 2026-12-24)
 
 What each agent can give through a mechanism it supports, for a process started as the program of a terminal. Evidence:
-**R** run on the real CLI here, **S** read in its source, **D** its documentation only. Pi and Oh My Pi are the adapters built: their rows were run end to end
+**R** run on the real CLI here, **S** read in its source, **D** its documentation only. Pi, Oh My Pi and Codex are the adapters built: their rows were run end to end
 in the developer instance where they say R. Every other row is a plan until its adapter passes the acceptance scenario.
 
 | Agent (version) | History | Live text | Tool events | Lifecycle | Identity | Submit | While busy | Commands | Skills | Approvals |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Pi 1.11.0 | yes, in process (R) | yes (R) | yes (D; no tool ran in the live scenario) | yes (R) | session, file, leaf (R) | in-process API (R) | waits for the answer and its tools (R) | full native list (R) | in the list, expanded when sent (R) | extension prompts only (D) |
 | Oh My Pi 19.8.14 | yes, in process (R) | yes (R) | yes (S; no tool ran in the live scenario) | yes (R) | session, file, leaf (R) | in-process API (R) | steers: taken after the current answer (R) | full native list (R) | in the list; run in Console, the API expands none (R) | own events, handled (S; none asked in the live scenario) |
-| Codex CLI 0.180.0 | yes, protocol (S) | yes, same server (S) | yes (S) | yes (S) | thread; switch by the TUI unknown | protocol (S) | Enter steers, Tab queues (S) | skills only; built-ins not listed (S) | yes (S) | yes (S) |
+| Codex CLI 0.180.0 | yes, from the app-server (R) | yes (R) | yes, shell commands (R); patches and MCP calls (S) | yes (R) | thread, followed through `/new` and `/resume` (R) | protocol, on the connection of the interface (R) | joins the turn: the request in flight is aborted and restarts with the message (R) | none: the app-server lists none (R) | not offered | yes: Chat waits, the answer is given in Console (R) |
 | Grok Build 1.0.116 | yes (S) | leader mode only (S) | leader mode (S) | yes (S) | session; no branch id | leader mode (S) | queues; steer by setting (S) | server commands; pager-local ones not (D) | yes (S) | leader mode (S) |
 | Claude Code 2.1.358 | transcript, internal format (D) | by lines, not tokens (D) | yes (D) | yes (D) | session and source (D) | terminal only | queued to after the tool calls (D) | none for a live process | disk scopes only (D) | yes (D) |
 | Factory Droid 1.41.0 | format undocumented | unknown | yes (D) | partial (D) | session and source (D) | terminal only | after the next tool call (D) | none for a live process | none for a live process | yes (D) |
@@ -290,24 +290,27 @@ Ordered by what can be built without leaving the invariants.
   and the parent chain of the sender is checked. Lifecycle, tools, identity and approvals. No history (the format is
   not documented), no live text, input through the PTY route, no picker. Chat is then a status and activity view;
   whether that is worth showing is decided when it is built.
-- **Codex CLI.** The interactive interface is a client of an app-server. Started with `--remote` on a server the
-  host started for that terminal, the host can be a second client of the same thread and gets text deltas, items,
-  status and approvals, and can send with `turn/start`, `turn/steer`, `thread/queue/add`.
-  **Proven on the real 0.180.0 binary** with a slow local provider (2026-12-24): `codex app-server --listen
-  unix://PATH`, the interface with `--remote unix://PATH`, a second client over WebSocket on the same socket. During
-  an answer the second client called `thread/loaded/list` and `thread/resume`: it was given the turn in progress with
-  the text written so far, then every `item/agentMessage/delta` to `turn/completed`. The app-server and the interface
-  kept their PID and start time, no process was started, one rollout file. What the proof also showed:
-  - `turn/steer` from the second client was shown by the interface as a user message and **aborted the model request
-    in flight**: the provider saw the first request end early and a new one with the steering message. For Codex,
-    sending while busy interrupts the answer being written; Chat has to say so, or use `thread/queue/add` (not tried).
-  - The server had a second loaded thread, an auxiliary one of the interface that it closes by itself. The adapter
-    must find the thread of the interface by an identity (`thread/started` after its own connection, or the session
-    id of a hook), never by taking the first loaded thread.
-  - Still open: the app-server is marked experimental; the PTY child is the interface and the engine is the server,
-    so the identity to keep is the server's, which the host starts and stops with the terminal; what a second client
-    is told when the interface changes thread (`/new`, `/resume`); which client wins an approval both can answer.
-  Built-in commands have no listing, so the picker would show skills only.
+- **Codex CLI (built).** The interactive interface is a client of an app-server. `CodexTerminalAgentAdapter` starts
+  it on one the host runs for the launch, through a relay of the host (`CodexRelay`): `codex app-server` on its
+  standard streams, and the interface with `--remote ws://127.0.0.1:PORT --remote-auth-token-env`. The relay passes
+  every message on unchanged and a `CodexConversation` reads them into the events every agent reports with.
+  - **Why a relay and not a second client.** The second-client attach was proven first (2026-12-24: a second
+    WebSocket client on `--listen unix://PATH` received the turn in progress and every delta). It cannot know which
+    thread the Console shows: `/new` is broadcast (`thread/started`), but `/resume` of a thread tells another client
+    nothing reliable, so Chat could send to a thread the Console no longer shows. Through the relay the host sees
+    the interface ask (`thread/start`, `thread/resume`, `thread/fork`, `thread/unsubscribe`) and the answers.
+  - **Checked on the real 0.180.0 binary, in the developer instance.** The interface accepts only `ws://host:port`
+    (no path), so each launch has its own loopback port. The threads the interface opens for itself (a title) are
+    `ephemeral` and are ignored. A request of the host on the same connection (`turn/start`) is shown by the
+    interface with its answer; its response is kept from the interface. `turn/steer` aborts the model request in
+    flight and the next one carries both messages; the partial answer is not in the thread, so its row is
+    withdrawn (`message_discard`). An approval (`item/commandExecution/requestApproval`) makes Chat wait until the
+    interface answers it. The record is read with `thread/turns/list` (`itemsView: full`), which a thread that has
+    no turn yet refuses. There is no `thread/queue/add`: a message sent while Codex works can only join the turn.
+  - **Limits.** The app-server lists no command of the interface and skills are named with `$`, not `/`: Chat
+    offers no list, and refuses a line that is one command name (`/model`) instead of sending it to the model. The
+    token of the connection stays in the environment of the interface; it is spent by the first connection. The
+    app-server is marked experimental. Reasoning, plans and images are not shown. Windows is untried.
 - **Grok Build.** The same shape as Codex through leader mode (`--leader`, a hidden flag; refused with a sandbox
   profile; the leader outlives the interface and has to be stopped). Read in the public source, which is older than
   the binary. Not built until it is proven on the current binary.
