@@ -290,7 +290,19 @@ public sealed class DesktopTerminalAgentsTests
         var credential = posted.GetProperty("headers").GetProperty("Authorization").GetString()!["Bearer ".Length..];
         // Claude Code gives the start of a session to commands only.
         Assert.AreEqual("command", hooks.GetProperty("SessionStart")[0].GetProperty("hooks")[0].GetProperty("type").GetString());
-        StringAssert.Contains(hooks.GetProperty("SessionStart")[0].GetProperty("hooks")[0].GetProperty("command").GetString(), url);
+        // The arguments of a command can be read by others: the credential is in a file, as the proxy it does not use.
+        var command = hooks.GetProperty("SessionStart")[0].GetProperty("hooks")[0].GetProperty("command").GetString()!;
+        StringAssert.StartsWith(command, "curl -q -K ");
+        Assert.IsFalse(command.Contains(credential, StringComparison.Ordinal));
+        var request = Path.Combine(Path.GetDirectoryName(settings)!, "curl.conf");
+        StringAssert.Contains(command, Path.GetFileName(request));
+        StringAssert.Contains(File.ReadAllText(request), credential);
+        StringAssert.Contains(File.ReadAllText(request), "noproxy = \"*\"");
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(request));
+            Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(Path.GetDirectoryName(settings)!));
+        }
 
         using var http = new HttpClient();
         async Task<HttpStatusCode> Hook(string name, string fields = "", string? token = null)
@@ -316,26 +328,65 @@ public sealed class DesktopTerminalAgentsTests
 
         // A message of Chat is typed in the terminal as a paste, then Enter; Claude Code then says it took it.
         Assert.AreEqual("refused", (await agent.SendAsync(generation, "Hello").WithinAsync(TestTime.Seconds(30))).Status, "the program has not asked for pastes yet: it takes no input");
-        fixture.Programs[^1].Show("\u001b[?2004h");
-        await WaitFor(() => agent.TellsPastes());
-        // A screen that does not show what was pasted takes no text: Enter would answer whatever it asks.
-        var unseen = await agent.SendAsync(generation, "Hello").WithinAsync(TestTime.Seconds(30));
-        Assert.AreEqual(("refused", "not_at_prompt"), (unseen.Status, unseen.Reason));
-        Assert.AreEqual("\u001b[200~Hello\u001b[201~", fixture.Programs[^1].Typed, "Enter was not pressed");
-        var sending = agent.SendAsync(generation, "Hello");
-        await WaitFor(() => fixture.Programs[^1].Typed == "\u001b[200~Hello\u001b[201~\u001b[200~Hello\u001b[201~");
-        fixture.Programs[^1].Show("> HelloHello");
-        await WaitFor(() => fixture.Programs[^1].Typed.EndsWith("\u001b[201~\r", StringComparison.Ordinal));
+        var program = fixture.Programs[^1];
+        const string rule = "────────────────────────────────────────", pasted = "\u001b[200~Hello\u001b[201~";
+        void Editor(string text = "", char mark = '❯', int? column = null) => program.Show("\u001b[?2004h\u001b[H\u001b[2J" + rule + "\r\n" + mark + "\u00a0" + text + "\r\n" + rule + "\u001b[2;" + (column ?? 3 + text.Length) + "H");
+        async Task<AgentSendResult> Send(string text = "Hello") => await agent.SendAsync(agent.State().Generation, text).WithinAsync(TestTime.Seconds(30));
+        async Task Shown(char mark, string text) => await WaitFor(() => terminal.ReadScreen().Rows[1].StartsWith(mark + "\u00a0" + text, StringComparison.Ordinal) || (text.Length == 0 && terminal.ReadScreen().Rows[1].Trim('\u00a0', ' ') == mark.ToString()));
+
+        // The shell mode of Claude Code runs what is typed. A line that was started there is not ours to send.
+        Editor(mark: '!');
+        await Shown('!', "");
+        Assert.AreEqual(new AgentSendResult("refused", "not_at_prompt"), await Send());
+        Editor("unfinished");
+        await Shown('❯', "unfinished");
+        Assert.AreEqual(new AgentSendResult("refused", "editor_in_use"), await Send());
+        Assert.AreEqual(string.Empty, program.Typed, "nothing was written in either");
+
+        // With the cursor before it, such a line is only seen once the paste is beside it: Enter is not pressed.
+        Editor("unfinished", column: 3);
+        await WaitFor(() => terminal.ReadScreen().CursorColumn == 2);
+        var beside = Send();
+        await WaitFor(() => program.Typed == pasted);
+        Editor("Hellounfinished", column: 8);
+        Assert.AreEqual(new AgentSendResult("uncertain", "pasted_not_submitted"), await beside);
+        // Somebody types between the paste and Enter.
+        Editor();
+        await Shown('❯', "");
+        var interrupted = Send();
+        await WaitFor(() => program.Typed == pasted + pasted);
+        terminal.Write("x");
+        Editor("Hello");
+        Assert.AreEqual(new AgentSendResult("uncertain", "pasted_not_submitted"), await interrupted);
+        // A command of the interface is only put in the editor. In a terminal of a few rows its menu hides the editor.
+        Editor();
+        await Shown('❯', "");
+        Assert.AreEqual(new AgentSendResult("console"), await Send("/model"));
+        await WaitFor(() => program.Typed.EndsWith("\u001b[200~/model\u001b[201~", StringComparison.Ordinal));
+        Assert.IsFalse(program.Typed.Contains('\r', StringComparison.Ordinal), "Enter was never pressed");
+
+        var before = program.Typed.Length;
+        Editor();
+        await Shown('❯', "");
+        var sending = Send();
+        await WaitFor(() => program.Typed[before..] == pasted);
+        // The focus and the mouse of the window are told on the same way, and are no keys of the user.
+        terminal.Write("\u001b[I");
+        Editor("Hello");
+        await WaitFor(() => program.Typed.EndsWith('\r'));
         Assert.IsFalse(sending.IsCompleted);
         Assert.AreEqual(HttpStatusCode.OK, await Hook("UserPromptSubmit", "\"prompt\":\"Hello\""));
         Assert.AreEqual("delivered", (await sending.WithinAsync(TestTime.Seconds(30))).Status);
         Assert.AreEqual("working", agent.State().State);
 
         // A question is held while Console shows it; what the tool then did says it was answered.
+        Assert.AreEqual(HttpStatusCode.OK, await Hook("PreToolUse", "\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\""));
         var asked = Hook("PermissionRequest", "\"tool_name\":\"Bash\"");
         await WaitFor(() => agent.State().State == "asking");
-        Assert.IsFalse(asked.IsCompleted);
-        Assert.AreEqual(HttpStatusCode.OK, await Hook("PostToolUse", "\"tool_name\":\"Bash\""));
+        Assert.AreEqual(HttpStatusCode.OK, await Hook("PostToolUse", "\"tool_name\":\"Bash\",\"tool_use_id\":\"t7\",\"agent_id\":\"a1\""));
+        await Task.Delay(TestTime.Milliseconds(200));
+        Assert.IsFalse(asked.IsCompleted, "what a sub-agent does answers nothing");
+        Assert.AreEqual(HttpStatusCode.OK, await Hook("PostToolUse", "\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\""));
         Assert.AreEqual(HttpStatusCode.OK, await asked.WithinAsync(TestTime.Seconds(30)));
         await WaitFor(() => agent.State().State == "working");
 
@@ -365,9 +416,23 @@ public sealed class DesktopTerminalAgentsTests
         await WaitFor(() => agent.State() is { State: "working", Question: null });
         Assert.AreEqual("not_asked", (await agent.AnswerAsync(generation, question, "allow").WithinAsync(TestTime.Seconds(30))).Reason);
 
-        // The file of the hooks goes with the launch.
+        // A question that was turned down in Console without a word is over once Console shows its editor again.
+        program.Show("\u001b[H\u001b[2J" + rule + "\r\n Bash command\r\n ❯ 1. Yes\u001b[3;2H");
+        var turned = Asked();
+        await WaitFor(() => agent.State().State == "asking");
+        await Task.Delay(ClaudeLink.ReadPace * (ClaudeLink.LooksWithoutQuestion + 2));
+        Assert.IsFalse(turned.IsCompleted, "Console still shows it");
+        Editor();
+        Assert.AreEqual("{}", await turned.WithinAsync(TestTime.Seconds(30)));
+        await WaitFor(() => agent.State().State == "working");
+
+        // The transcript is replaced: what was shown of it is not what the conversation is any more.
+        await File.WriteAllTextAsync(Path.Combine(fixture.Folder, "s1.jsonl"), "{\"type\":\"user\",\"uuid\":\"u-2\",\"message\":{\"role\":\"user\",\"content\":\"Something else, and longer than it was\"}}\n");
+        await WaitFor(() => agent.State() is { Consistent: true } state && state.Generation != generation && agent.Read(0).Rows.Single().EntryId == "u-2");
+
+        // The files of the hooks go with the launch.
         fixture.Programs[^1].End(0);
-        await WaitFor(() => !File.Exists(settings));
+        await WaitFor(() => !Directory.Exists(Path.GetDirectoryName(settings)));
     }
 
     [TestMethod]

@@ -99,7 +99,7 @@ internal sealed class DesktopTerminal : IDisposable
     private string? _title;
     private int _columns, _rows;
     private int _views, _visible;
-    private long _pendingInput;
+    private long _pendingInput, _typed;
     private long _lastOutput;
     private bool _listed;
     private bool _running = true;
@@ -199,9 +199,40 @@ internal sealed class DesktopTerminal : IDisposable
         {
             if (!_running || _pendingInput + data.Length > MaximumPendingInput) return false;
             _pendingInput += data.Length;
+            if (!IsReport(text)) _typed++;
         }
         return _input.Writer.TryWrite(data);
     }
+
+    /// <summary>
+    /// Sends text to the program only if its screen is what the caller expects at that moment, everything typed
+    /// before was given to it, and, after <paramref name="since"/>, nobody typed anything else.
+    /// </summary>
+    /// <param name="text">What the keyboard sends; empty to only look.</param>
+    /// <param name="since">What an earlier call gave as <paramref name="typed"/>, or null.</param>
+    /// <param name="ready">Whether the screen is the expected one. It is called under the lock of the terminal.</param>
+    /// <param name="typed">Counts what was typed in the terminal, this text included.</param>
+    /// <returns>Whether the text was sent.</returns>
+    internal bool WriteWhen(string text, long? since, Func<TerminalScreenText, bool> ready, out long typed)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentNullException.ThrowIfNull(ready);
+        var data = Encoding.UTF8.GetBytes(text);
+        lock (_gate)
+        {
+            typed = _typed;
+            if (!_running || _pendingInput > 0 || data.Length > MaximumPendingInput || (since is { } count && count != _typed) || !ready(ReadScreen())) return false;
+            if (data.Length == 0) return true;
+            _pendingInput += data.Length;
+            typed = ++_typed;
+            return _input.Writer.TryWrite(data);
+        }
+    }
+
+    // What a terminal answers or tells a program by itself (its cursor, its colors, its focus, the mouse over it) is
+    // written as its keyboard is, and is nothing the user typed.
+    private static bool IsReport(string text)
+        => text.Length > 2 && text[0] == '\u001b' && (text[1] is ']' or 'P' || (text[1] == '[' && (text[2] is '<' or 'M' or '?' || text[^1] is 'I' or 'O' or 'R' or 'c' or 'n' or 't')));
 
     /// <summary>Gives the screen another size.</summary>
     public void Resize(int columns, int rows)

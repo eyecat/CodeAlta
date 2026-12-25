@@ -54,7 +54,20 @@ public sealed class AntigravityConversationTests
 
         public string? Transcript => _conversation.Transcript;
 
-        public AntigravityOutput Entered() => Do(_conversation.Entered);
+        /// <summary>The message on its way was pasted and Enter was pressed; then the editor let go of it.</summary>
+        public AntigravityOutput Entered()
+        {
+            _conversation.Entered();
+            return Do(_conversation.Taken);
+        }
+
+        public AntigravityOutput Answered(string command, string status) => Do(output => _conversation.Answered(command, status, output));
+
+        public AntigravityOutput Reopen() => Do(_conversation.Reopen);
+
+        public AntigravityOutput Covered(bool covered) => Do(output => _conversation.Covered(covered, output));
+
+        public AntigravityOutput End(string status) => Do(output => _conversation.End(status, null, output));
 
         public AntigravityOutput Tick() => Do(_conversation.Tick);
 
@@ -185,16 +198,57 @@ public sealed class AntigravityConversationTests
         var opened = reader.Shown(null);
         CollectionAssert.AreEqual(new[] { "open" }, Types(opened));
         Assert.AreEqual("ok", Status(reader.Branch()));
-        var sent = reader.Send("hello");
-        Assert.AreEqual(("hello", true), sent.Typed.Single());
+        reader.Send("hello");
         Assert.AreEqual(0, reader.Entered().Results.Count);
-        // The conversation the prompt made: the same epoch, read again, and the message is still waited for.
+        // The conversation the prompt made is published as what it is, and the message is still waited for.
         var appeared = reader.Shown("c1");
-        CollectionAssert.AreEqual(new[] { "lost" }, Types(appeared));
-        Assert.AreEqual(1, appeared.Events[0]["epoch"]!.GetValue<long>());
+        CollectionAssert.AreEqual(new[] { "open" }, Types(appeared));
+        Assert.AreEqual(("c1", 2L), (appeared.Events[0]["sessionId"]!.GetValue<string>(), appeared.Events[0]["epoch"]!.GetValue<long>()));
         Assert.AreEqual(0, appeared.Results.Count);
         var first = reader.Update("c1", true, (0, User("hello")));
         Assert.AreEqual("delivered", Status(first));
+    }
+
+    [TestMethod]
+    public void AConversationThatIsResumedBeforeTheFirstPromptIsNotTheOneADraftWasWrittenFor()
+    {
+        var reader = new Reader();
+        reader.Shown(null);
+        reader.Send("hello");
+        var resumed = reader.Shown("old");
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(resumed));
+        Assert.AreEqual(("refused", "stale"), (Status(resumed), Reason(resumed)), "nothing was typed yet");
+        Assert.AreEqual("stale", Reason(reader.Send("hello", id: "c2")));
+    }
+
+    [TestMethod]
+    public void AConversationThatWasCompactedIsAnotherOneForADraft()
+    {
+        var reader = Open((0, User("Before")), (1, Planner("Answer.", Done)));
+        var compacted = reader.Update("c1", false, (2, new JsonObject { ["type"] = "CORTEX_STEP_TYPE_CHECKPOINT", ["status"] = Done }));
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(compacted));
+        Assert.AreEqual("c1", compacted.Events[1]["sessionId"]!.GetValue<string>());
+        Assert.AreEqual("stale", Reason(reader.Send("hello")));
+        Assert.AreEqual(2, reader.Branch(epoch: 2).Results.Single().Result["entries"]!.AsArray().Count, "what was said stays to be read");
+        Assert.AreEqual(0, reader.Update("c1", false, (2, new JsonObject { ["type"] = "CORTEX_STEP_TYPE_CHECKPOINT", ["status"] = Done })).Events.Count, "told again, it is the same one");
+        // One that is found in the record happened before.
+        Assert.AreEqual(1, Open((0, new JsonObject { ["type"] = "CORTEX_STEP_TYPE_CHECKPOINT", ["status"] = Done })).Send("hello").Typed is null ? 0 : 1);
+
+        var documented = new Reader();
+        documented.Told("idle");
+        documented.Branch();
+        documented.Lines(record: true, Request(0, "Before"));
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(documented.Lines(record: false, Line(1, "CHECKPOINT", "summary"))));
+    }
+
+    [TestMethod]
+    public void AConversationThatIsReadAgainFromTheStartKeepsNothingOfWhatWasRead()
+    {
+        var reader = Open((0, User("Before")), (1, Planner("Undone.", Done)));
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(reader.Reopen()));
+        Assert.AreEqual(0, reader.Branch(epoch: 2).Results.Count);
+        var record = reader.Update("c1", false, (0, User("Before"))).Results.Single().Result["entries"]!.AsArray();
+        Assert.AreEqual(1, record.Count);
     }
 
     [TestMethod]
@@ -203,13 +257,15 @@ public sealed class AntigravityConversationTests
         var reader = Open((0, User("Before")));
         var sent = reader.Send("two\nlines\u001b[201~");
         // Nothing of the message ends the paste or presses Enter early.
-        Assert.AreEqual(("two\rlines[201~", true), sent.Typed.Single());
+        Assert.AreEqual(("\u001b[200~two\rlines[201~\u001b[201~", true), (sent.Typed!.Paste, sent.Typed.Enter));
         Assert.AreEqual(0, sent.Results.Count);
         Assert.AreEqual("busy", Reason(reader.Send("another", id: "c2")));
+        // The same words sent in Console before Enter was pressed here are not this message.
+        Assert.AreEqual(0, reader.Update("c1", false, (1, User("two\nlines[201~"))).Results.Count);
         reader.Entered();
         // An earlier step with the same text is not this message.
         Assert.AreEqual(0, reader.Update("c1", false, (0, User("two\nlines[201~"))).Results.Count);
-        var delivered = reader.Update("c1", true, (1, User("two\nlines[201~")));
+        var delivered = reader.Update("c1", true, (2, User("two\nlines[201~")));
         Assert.AreEqual(("c1", "delivered"), (delivered.Results.Single().Command, Status(delivered)));
 
         // While it works, the interface keeps the message for later and shows no step: that is all that is known.
@@ -227,11 +283,11 @@ public sealed class AntigravityConversationTests
         Assert.AreEqual("stale", Reason(reader.Send("hello", epoch: 7)));
         reader.Send("hello");
         reader.Entered();
-        reader.Now += AntigravityConversation.SubmitPatience;
+        reader.Now += TypedMessage.Patience;
         Assert.AreEqual(0, reader.Tick().Results.Count);
         reader.Now += 1;
         var late = reader.Tick();
-        Assert.AreEqual(("uncertain", "pasted_not_submitted"), (Status(late), Reason(late)));
+        Assert.AreEqual(("uncertain", "not_confirmed"), (Status(late), Reason(late)));
         // It is let go of: a step that comes later answers nothing.
         Assert.AreEqual(0, reader.Update("c1", true, (0, User("hello"))).Results.Count);
     }
@@ -242,11 +298,11 @@ public sealed class AntigravityConversationTests
         var reader = Open();
         reader.Commands.Add("plan");
         var console = reader.Send("/model");
-        Assert.AreEqual(("/model", false), console.Typed.Single());
-        Assert.AreEqual("console", Status(console));
+        Assert.AreEqual((0, "/model", false), (console.Results.Count, console.Typed!.Text, console.Typed.Enter));
+        Assert.AreEqual("console", Status(reader.End("console")));
 
         var sent = reader.Send("/plan tidy", id: "c2");
-        Assert.AreEqual(("/plan tidy", true), sent.Typed.Single());
+        Assert.AreEqual(("/plan tidy", true), (sent.Typed!.Text, sent.Typed.Enter));
         reader.Entered();
         // Its step does not say what was typed: the turn that starts is what delivers it.
         var started = reader.Update("c1", true);
@@ -261,26 +317,40 @@ public sealed class AntigravityConversationTests
         var state = asked.Events.Last();
         Assert.AreEqual("state", state["type"]!.GetValue<string>());
         Assert.IsTrue(state["asking"]!.GetValue<bool>());
-        Assert.AreEqual("s1", state["question"]!["id"]!.GetValue<string>());
+        var question = state["question"]!["id"]!.GetValue<string>();
         Assert.AreEqual("permission", state["question"]!["kind"]!.GetValue<string>());
         Assert.AreEqual("run_command", state["question"]!["title"]!.GetValue<string>());
-        Assert.AreEqual("echo ok", state["question"]!["text"]!.GetValue<string>());
+        Assert.AreEqual("echo ok\nWaitMsBeforeAsync: 5000", state["question"]!["text"]!.GetValue<string>(), "everything the call is given");
 
         Assert.AreEqual("asking", Reason(reader.Send("hello")));
         Assert.AreEqual("not_asked", Reason(reader.Answer("s9", "allow")));
-        Assert.AreEqual("invalid", Reason(reader.Answer("s1", "maybe")));
-        var allowed = reader.Answer("s1", "allow");
+        Assert.AreEqual("invalid", Reason(reader.Answer(question, "maybe")));
+        var allowed = reader.Answer(question, "allow");
         Assert.AreEqual(0, allowed.Results.Count);
         Assert.AreEqual("{\"cascadeId\":\"c1\",\"interaction\":{\"trajectoryId\":\"t-c1\",\"stepIndex\":1,\"permission\":{\"allow\":true}}}", allowed.Interactions.Single().Interaction.ToJsonString());
-        var denied = reader.Answer("s1", "deny").Interactions.Single().Interaction["interaction"]!["permission"]!;
+        // One answer: a second one is given to nothing, also when nobody knows what became of the first.
+        Assert.IsNull(allowed.Events.Single()["question"]);
+        Assert.AreEqual("not_asked", Reason(reader.Answer(question, "deny", id: "a2")));
+        Assert.AreEqual("uncertain", Status(reader.Answered("a1", "uncertain")));
+        Assert.AreEqual("not_asked", Reason(reader.Answer(question, "deny", id: "a2")));
+        // Only the server turning it down makes it a question again.
+        var refused = reader.Answered("a1", "refused");
+        Assert.AreEqual(question, refused.Events.Single()["question"]!["id"]!.GetValue<string>());
+        var denied = reader.Answer(question, "deny").Interactions.Single().Interaction["interaction"]!["permission"]!;
         Assert.IsFalse(denied["allow"]!.GetValue<bool>());
+
+        // The same step told again asks nothing new; another call in its place is another question.
+        Assert.AreEqual(0, reader.Update("c1", true, (1, Tool(Waiting, interaction: Permission()))).Events.Count);
+        var replaced = reader.Update("c1", true, (1, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"rm -r .\"}"))).Events.Single()["question"]!;
+        Assert.AreNotEqual(question, replaced["id"]!.GetValue<string>());
+        Assert.AreEqual("not_asked", Reason(reader.Answer(question, "allow", id: "a3")));
 
         // The step that stops waiting is no longer a question, whoever answered it.
         var failed = reader.Update("c1", true, (1, Tool("CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_TYPE_RUN_COMMAND")));
         CollectionAssert.AreEqual(new[] { "recorded", "state" }, Types(failed));
         Assert.IsTrue(failed.Events[0]["entries"]![0]!["isError"]!.GetValue<bool>());
         Assert.IsFalse(failed.Events[1]["asking"]!.GetValue<bool>());
-        Assert.AreEqual("not_asked", Reason(reader.Answer("s1", "allow")));
+        Assert.AreEqual("not_asked", Reason(reader.Answer(replaced["id"]!.GetValue<string>(), "allow")));
     }
 
     [TestMethod]
@@ -291,9 +361,10 @@ public sealed class AntigravityConversationTests
         var question = asked.Events.Last()["question"]!;
         Assert.AreEqual("choice", question["kind"]!.GetValue<string>());
         Assert.AreEqual("Pick one?", question["text"]!.GetValue<string>());
-        Assert.AreEqual("[\"red\",\"blue\"]", question["options"]!.ToJsonString());
-        Assert.AreEqual("invalid", Reason(reader.Answer("s0", "green")));
-        var answered = reader.Answer("s0", "blue").Interactions.Single().Interaction["interaction"]!;
+        Assert.AreEqual("[{\"id\":\"o0\",\"label\":\"red\"},{\"id\":\"o1\",\"label\":\"blue\"}]", question["options"]!.ToJsonString());
+        var named = question["id"]!.GetValue<string>();
+        Assert.AreEqual("invalid", Reason(reader.Answer(named, "blue")));
+        var answered = reader.Answer(named, "o1").Interactions.Single().Interaction["interaction"]!;
         Assert.AreEqual(0, answered["stepIndex"]!.GetValue<int>());
         Assert.AreEqual("{\"responses\":[{\"question\":\"Pick one?\",\"selectedOptionIds\":[\"o-blue\"]}]}", answered["askQuestion"]!.ToJsonString());
 
@@ -352,10 +423,10 @@ public sealed class AntigravityConversationTests
         reader.Entered();
         // The conversation of the first prompt is the one that was open; its transcript is then the record.
         var appeared = reader.Told("working");
-        CollectionAssert.AreEqual(new[] { "lost", "state" }, Types(appeared));
+        CollectionAssert.AreEqual(new[] { "open", "state" }, Types(appeared));
         Assert.IsTrue(appeared.Events[1]["busy"]!.GetValue<bool>());
         StringAssert.EndsWith(reader.Transcript, "transcript.jsonl");
-        Assert.AreEqual(0, reader.Branch().Results.Count);
+        Assert.AreEqual(0, reader.Branch(epoch: 2).Results.Count);
         var found = reader.Lines(record: true, Request(0, "hello"));
         Assert.AreEqual(0, found.Events.Count);
         CollectionAssert.AreEquivalent(new[] { "delivered", "ok" }, found.Results.Select(static item => item.Result["status"]!.GetValue<string>()).ToArray());
@@ -368,7 +439,7 @@ public sealed class AntigravityConversationTests
         Assert.IsFalse(entries[0]!["isError"]!.GetValue<bool>());
         Assert.AreEqual(("assistant", "Done."), (entries[1]!["role"]!.GetValue<string>(), entries[1]!["text"]!.GetValue<string>()));
         // What the program adds around the words of the user for the model is not what the user wrote.
-        var record = reader.Branch().Results.Single().Result["entries"]!.AsArray();
+        var record = reader.Branch(epoch: 2).Results.Single().Result["entries"]!.AsArray();
         Assert.AreEqual("hello", record[0]!["text"]!.GetValue<string>());
         Assert.AreEqual(3, record.Count);
         // A line that is read again is not recorded twice.
@@ -389,6 +460,12 @@ public sealed class AntigravityConversationTests
         Assert.IsNull(asked["question"]);
         Assert.AreEqual("asking", Reason(reader.Send("hello")));
         Assert.AreEqual("not_asked", Reason(reader.Answer("s0", "allow")));
+        // A question that is no tool of its own is told as work. Console shows no editor then, and that is what says it.
+        reader.Told("tool_use");
+        Assert.IsTrue(reader.Covered(true).Events.Single()["asking"]!.GetValue<bool>());
+        Assert.AreEqual("asking", Reason(reader.Send("hello")));
+        Assert.IsFalse(reader.Covered(false).Events.Single()["asking"]!.GetValue<bool>());
+        reader.Told("tool_use", pending: true);
         // The same state told again changes nothing.
         Assert.AreEqual(0, reader.Told("tool_use", pending: true).Events.Count);
         Assert.IsFalse(reader.Told("idle").Events.Single()["asking"]!.GetValue<bool>());

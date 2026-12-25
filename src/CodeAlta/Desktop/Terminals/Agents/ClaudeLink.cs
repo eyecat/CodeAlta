@@ -14,8 +14,8 @@ namespace CodeAlta.Desktop.Terminals.Agents;
 /// address of the loopback that only this launch knows; and its transcript, read as it grows.
 /// <para>
 /// The program is the program of the terminal, which owns it: the link starts nothing. A message of Chat is pasted
-/// in that terminal. A hook that asks permission is held while Claude Code shows the same question in Console, so
-/// that the host knows something is asked; an answer given in Console ends it.
+/// in that terminal, while it shows its editor (<see cref="AgentEditor"/>). A hook that asks permission is held while
+/// Claude Code shows the same question in Console, so that Chat can answer it; an answer given in Console ends it.
 /// </para>
 /// </summary>
 internal sealed class ClaudeLink : ITerminalAgentRelay
@@ -28,10 +28,16 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     internal const int MaximumConcurrentHooks = 64;
     /// <summary>How often the transcript is looked at.</summary>
     internal static readonly TimeSpan ReadPace = TimeSpan.FromMilliseconds(300);
-    /// <summary>How long the terminal is given to show what was pasted, and how often it is looked at.</summary>
-    internal static readonly TimeSpan EchoPatience = TimeSpan.FromSeconds(3), EchoPace = TimeSpan.FromMilliseconds(100);
-    /// <summary>How much of the first line of a message is looked for on the screen.</summary>
-    internal const int EchoLength = 16;
+    /// <summary>How long a hook waits for the transcript to be read before it, when its file does not answer.</summary>
+    internal static readonly TimeSpan CatchUpPatience = TimeSpan.FromSeconds(1);
+    /// <summary>How long the end of a link waits for what it still does.</summary>
+    internal static readonly TimeSpan EndPatience = TimeSpan.FromSeconds(3);
+    /// <summary>How many looks in a row must find the editor of Claude Code before a question is taken for answered there.</summary>
+    internal const int LooksWithoutQuestion = 10;
+    /// <summary>The mark of the prompt of Claude Code. The one of its shell mode is another.</summary>
+    internal const char Mark = '❯';
+    /// <summary>What the hooks post to.</summary>
+    internal const string HookPath = "/hook";
     /// <summary>How long a hook that asks permission is held at most, in seconds; Claude Code is given the same time.</summary>
     internal const int QuestionPatience = 3600;
     /// <summary>The most commands listed from the files of the folders.</summary>
@@ -40,22 +46,27 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     private readonly Lock _gate = new();
     private readonly HttpListener _listener;
     private readonly string _token, _folder;
-    private readonly string? _settings;
+    private readonly string? _private;
     private readonly ClaudeConversation _conversation = new(static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     private readonly CancellationTokenSource _closing = new();
     private readonly TaskCompletionSource<TerminalAgent> _agent = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonObject?>> _held = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<(JsonObject Decision, string Command)?>> _held = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _hooks = new(MaximumConcurrentHooks);
-    private long _sequence, _offset, _question;
-    private string? _reading;
+    // Files are read by one at a time, never under the lock of the conversation: a file that does not answer holds up
+    // what reads files, and nothing else.
+    private readonly SemaphoreSlim _files = new(1);
+    private AppendedFile? _file;
+    private long _fileEpoch = -1, _unread = -1;
+    private (string Folder, long At, IReadOnlyList<ClaudeCommand> Commands)? _listed;
+    private readonly Task[] _workers;
+    private Task _typing = Task.CompletedTask;
+    private long _sequence, _question;
     private Task? _cleanup;
 
-    private ClaudeLink(HttpListener listener, string url, string token, string folder, string? settings)
+    private ClaudeLink(HttpListener listener, string url, string token, string folder, string? @private)
     {
-        (_listener, Url, _token, _folder, _settings) = (listener, url, token, folder, settings);
-        _ = Task.Run(AcceptAsync);
-        _ = Task.Run(PumpCommandsAsync);
-        _ = Task.Run(FollowAsync);
+        (_listener, Url, _token, _folder, _private) = (listener, url, token, folder, @private);
+        _workers = [Task.Run(AcceptAsync), Task.Run(PumpCommandsAsync), Task.Run(FollowAsync)];
     }
 
     /// <inheritdoc />
@@ -64,9 +75,9 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     /// <summary>Opens the address the hooks of one launch post to.</summary>
     /// <param name="folder">The folder the agent starts in.</param>
     /// <param name="token">What every hook names itself with.</param>
-    /// <param name="settings">The file the hooks are given in, deleted when the link ends; or null.</param>
+    /// <param name="private">The folder of the launch, deleted when the link ends; or null.</param>
     /// <returns>The link, or null when no address could be opened.</returns>
-    internal static ClaudeLink? Start(string folder, string token, string? settings)
+    internal static ClaudeLink? Start(string folder, string token, string? @private)
     {
         ArgumentNullException.ThrowIfNull(folder);
         ArgumentException.ThrowIfNullOrEmpty(token);
@@ -83,7 +94,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
             listener.Prefixes.Add($"http://127.0.0.1:{port}/");
             try { listener.Start(); }
             catch (HttpListenerException) { listener.Close(); continue; }
-            return new ClaudeLink(listener, $"http://127.0.0.1:{port}", token, folder, settings);
+            return new ClaudeLink(listener, $"http://127.0.0.1:{port}{HookPath}", token, folder, @private);
         }
         return null;
     }
@@ -126,7 +137,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     {
         var request = context.Request;
         var credential = request.Headers["Authorization"] is { } header && header.StartsWith("Bearer ", StringComparison.Ordinal) ? header["Bearer ".Length..] : null;
-        if (request.HttpMethod != "POST" || request.Url?.AbsolutePath != "/hook" || !IPAddress.IsLoopback(request.RemoteEndPoint.Address) || credential is null
+        if (request.HttpMethod != "POST" || request.Url?.AbsolutePath != HookPath || !IPAddress.IsLoopback(request.RemoteEndPoint.Address) || credential is null
             || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(credential), Encoding.UTF8.GetBytes(_token)))
         {
             Answer(context, 403);
@@ -148,55 +159,41 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         var hook = document.RootElement;
         var asks = hook.ValueKind == JsonValueKind.Object && hook.TryGetProperty("hook_event_name", out var name) && name.ValueKind == JsonValueKind.String && name.GetString() == "PermissionRequest";
         var question = asks ? "q" + Interlocked.Increment(ref _question).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
-        var held = question is null ? null : new TaskCompletionSource<JsonObject?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = question is null ? null : new TaskCompletionSource<(JsonObject Decision, string Command)?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The program can be faster than what starts it: what it says first waits for the agent it is said of.
+        var agent = await _agent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // What Claude Code recorded before it posted the hook comes first: the message of the user before the
+        // answer the hook shows, a result before what follows it.
+        await CatchUpAsync(CatchUpPatience, cancellationToken).ConfigureAwait(false);
         if (question is not null) _held[question] = held!;
-        lock (_gate)
+        Carry(output =>
         {
-            // What Claude Code recorded before it posted the hook comes first: the message of the user before the
-            // answer the hook shows, a result before what follows it.
-            var before = new ClaudeOutput();
-            Read(before);
-            CarryOut(before);
-            var output = new ClaudeOutput();
             _conversation.Hook(hook, question, output);
-            CarryOut(output);
-        }
-        if (asks)
+            // One of a conversation that was left is no question of this one.
+            if (question is not null && !_conversation.Asks(question)) output.Settled.Add(question);
+        });
+        if (!asks)
         {
-            // Claude Code shows the question in Console meanwhile. The request ends when it was answered there, or
-            // after a long while; it is then answered without a decision, which leaves the question to Console.
-            // or when the user answered it in Chat, which the request is then answered with.
-            JsonObject? decision = null;
-            try { decision = await held!.Task.WaitAsync(TimeSpan.FromSeconds(QuestionPatience), cancellationToken).ConfigureAwait(false); }
-            catch (Exception exception) when (exception is TimeoutException or OperationCanceledException) { }
-            _held.TryRemove(question!, out _);
-            lock (_gate)
-            {
-                var output = new ClaudeOutput();
-                _conversation.Answered(question!, output);
-                CarryOut(output);
-            }
-            if (decision is not null)
-            {
-                Answer(context, 200, new JsonObject { ["hookSpecificOutput"] = new JsonObject { ["hookEventName"] = "PermissionRequest", ["decision"] = decision } }.ToJsonString());
-                return;
-            }
+            Answer(context, 200);
+            return;
         }
-        else
+        // Claude Code shows the question in Console meanwhile. The request ends when it is known to be answered there,
+        // or after a long while: it is then answered without a decision, which leaves the question to Console. It is
+        // answered with a decision when the user took it in Chat.
+        (JsonObject Decision, string Command)? decided = null;
+        try { decided = await held!.Task.WaitAsync(TimeSpan.FromSeconds(QuestionPatience), cancellationToken).ConfigureAwait(false); }
+        catch (Exception exception) when (exception is TimeoutException or OperationCanceledException) { }
+        // One that came at the last moment is not lost.
+        if (!_held.TryRemove(question!, out _) && decided is null && held!.Task.IsCompletedSuccessfully) decided = held.Task.Result;
+        if (decided is not { } chosen)
         {
-            // Whatever comes after a question says it was answered.
-            foreach (var (key, waiting) in _held.ToArray())
-            {
-                if (IsLater(hook) && _held.TryRemove(key, out _)) waiting.TrySetResult(null);
-            }
+            Carry(output => _conversation.Answered(question!, output));
+            Answer(context, 200);
+            return;
         }
-        Answer(context, 200);
+        var given = Answer(context, 200, new JsonObject { ["hookSpecificOutput"] = new JsonObject { ["hookEventName"] = "PermissionRequest", ["decision"] = chosen.Decision } }.ToJsonString());
+        Result(agent, chosen.Command, given ? new JsonObject { ["status"] = "answered" } : new JsonObject { ["status"] = "uncertain", ["reason"] = "not_taken" });
     }
-
-    // A hook that only tells of the question, or of the tool it is about, comes with it, not after it.
-    private static bool IsLater(JsonElement hook)
-        => hook.ValueKind == JsonValueKind.Object && hook.TryGetProperty("hook_event_name", out var name) && name.ValueKind == JsonValueKind.String
-            && name.GetString() is not ("Notification" or "PreToolUse" or "PermissionRequest");
 
     // What Chat asks: taken from the agent as the program of another agent takes it, and answered the same way.
     private async Task PumpCommandsAsync()
@@ -212,94 +209,63 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
                 var commands = await agent.PollAsync(cancellationToken).ConfigureAwait(false);
                 if (commands.Count == 0) continue;
                 using var document = JsonDocument.Parse(commands.ToJsonString());
-                foreach (var command in document.RootElement.EnumerateArray()) Begin(agent, command);
+                foreach (var command in document.RootElement.EnumerateArray()) await BeginAsync(agent, command.Clone(), cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException or IOException or InvalidOperationException) { }
     }
 
-    private void Begin(TerminalAgent agent, JsonElement command)
+    private async Task BeginAsync(TerminalAgent agent, JsonElement command, CancellationToken cancellationToken)
     {
-        var id = command.TryGetProperty("id", out var named) && named.ValueKind == JsonValueKind.String ? named.GetString() : null;
-        var type = command.TryGetProperty("type", out var kind) && kind.ValueKind == JsonValueKind.String ? kind.GetString() : null;
+        var id = Text(command, "id");
+        var type = Text(command, "type");
         if (id is null) return;
-        string folder;
-        lock (_gate) folder = _conversation.Folder ?? _folder;
         if (type == "branch")
         {
             var count = command.TryGetProperty("count", out var asked) && asked.ValueKind == JsonValueKind.Number && asked.TryGetInt32(out var number) ? Math.Clamp(number, 1, TerminalAgent.MaximumRows) : TerminalAgent.MaximumLoadedRows;
-            lock (_gate)
-            {
-                var (lines, cut) = _conversation.Transcript is { } path ? Tail(path) : ([], false);
-                var entries = _conversation.Record(lines);
-                var rows = new JsonArray();
-                foreach (var entry in entries.Skip(Math.Max(0, entries.Count - count)).ToArray())
-                {
-                    entries.Remove(entry);
-                    rows.Add(entry);
-                }
-                Result(agent, id, new JsonObject { ["status"] = "ok", ["entries"] = rows, ["more"] = cut || entries.Count > 0 });
-            }
+            await _files.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try { Record(agent, id, count); }
+            finally { _files.Release(); }
             return;
         }
-        var listed = ClaudeCommands.Read(folder, MaximumCommands);
+        // Only what names a command is looked up.
+        IReadOnlyList<ClaudeCommand> listed = type == "commands" || (type == "send" && ClaudeConversation.CommandOf(Text(command, "text") ?? string.Empty) is not null) ? Commands() : [];
         if (type == "commands")
         {
-            var query = command.TryGetProperty("query", out var typed) && typed.ValueKind == JsonValueKind.String ? typed.GetString() ?? string.Empty : string.Empty;
+            var query = Text(command, "query") ?? string.Empty;
             var items = new JsonArray();
             foreach (var item in listed.Where(item => item.Name.Contains(query, StringComparison.OrdinalIgnoreCase)).OrderBy(item => item.Name.StartsWith(query, StringComparison.OrdinalIgnoreCase) ? 0 : 1))
                 items.Add(new JsonObject { ["value"] = item.Name, ["label"] = item.Hint.Length > 0 ? item.Name + " " + item.Hint : item.Name, ["description"] = item.Description });
             Result(agent, id, new JsonObject { ["status"] = "ok", ["items"] = items });
             return;
         }
-        ClaudeOutput output;
-        lock (_gate)
-        {
-            output = new ClaudeOutput();
-            _conversation.Begin(command, agent.TellsPastes(), listed.Select(static item => item.Name).ToHashSet(StringComparer.Ordinal), output);
-            CarryOut(output);
-        }
-        foreach (var (text, enter) in output.Typed) _ = TypeAsync(agent, text, enter);
+        if (Carry(output => _conversation.Begin(command, agent.TellsPastes(), listed.Select(static item => item.Name).ToHashSet(StringComparer.Ordinal), output)).Typed is { } message)
+            _typing = TypeAsync(agent, message, cancellationToken);
     }
 
-    // The paste and the key are two writes, as they are for a user. Enter is pressed only once the terminal shows
-    // what was pasted: a screen that takes no text (a question of the program nobody announced) would take Enter
-    // for its own answer.
-    private async Task TypeAsync(TerminalAgent agent, string text, bool enter)
+    // What the files list, read again when it is older than what someone types in a moment.
+    private IReadOnlyList<ClaudeCommand> Commands()
     {
-        var line = text.Split('\r', 2)[0].Trim();
-        // Claude Code shows a long paste as a mark instead of its text.
-        string[] seen = [line.Length > EchoLength ? line[..EchoLength] : line, "[Pasted text"];
-        var before = agent.Shows(seen);
-        var typed = agent.Type("\u001b[200~" + text.Replace("\u001b[201~", string.Empty, StringComparison.Ordinal) + "\u001b[201~");
-        if (typed && !enter) return;
-        var reason = "terminal";
-        if (typed)
+        string folder;
+        lock (_gate) folder = _conversation.Folder ?? _folder;
+        if (_listed is not { } known || known.Folder != folder || Environment.TickCount64 - known.At > 2_000) _listed = known = (folder, Environment.TickCount64, ClaudeCommands.Read(folder, MaximumCommands));
+        return known.Commands;
+    }
+
+    private async Task TypeAsync(TerminalAgent agent, TypedMessage message, CancellationToken cancellationToken)
+    {
+        bool Holding(Action step)
         {
-            typed = false;
-            reason = "not_at_prompt";
-            try
+            lock (_gate)
             {
-                for (var waited = TimeSpan.Zero; waited < EchoPatience && !typed; waited += EchoPace)
-                {
-                    await Task.Delay(EchoPace, _closing.Token).ConfigureAwait(false);
-                    typed = agent.Shows(seen) > before;
-                }
-            }
-            catch (OperationCanceledException) { return; }
-            if (typed)
-            {
-                reason = "terminal";
-                typed = agent.Type("\r");
+                if (!_conversation.Sends(message.Command)) return false;
+                step();
+                return true;
             }
         }
-        if (typed) return;
-        lock (_gate)
-        {
-            var output = new ClaudeOutput();
-            _conversation.NotTyped(reason, output);
-            CarryOut(output);
-        }
+        // After Enter, Claude Code says itself that it took the message.
+        try { await TypedMessage.TypeAsync(message, agent, Mark, Holding, (status, reason) => Carry(output => _conversation.End(status, reason, output)), _conversation.Entered, static () => { }, cancellationToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
     }
 
     // The transcript is read as it grows: Claude Code appends whole lines, and says nothing when it does.
@@ -308,85 +274,107 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         var cancellationToken = _closing.Token;
         try
         {
+            var agent = await _agent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            var looks = 0;
             using var timer = new PeriodicTimer(ReadPace);
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                lock (_gate)
+                // A question that was turned down in Console can end without a hook. Its place then shows the editor again.
+                bool asking;
+                lock (_gate) asking = _conversation.Asking;
+                looks = asking && agent.Editor(Mark) is not null ? looks + 1 : 0;
+                Carry(output =>
                 {
-                    var output = new ClaudeOutput();
                     _conversation.Tick(output);
-                    Read(output);
-                    CarryOut(output);
-                }
+                    if (looks < LooksWithoutQuestion) return;
+                    _conversation.Unasked(output);
+                    looks = 0;
+                });
+                await CatchUpAsync(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException) { }
     }
 
-    private void Read(ClaudeOutput output)
+    // Reads what the transcript has that was not read, unless another reader does not end in time.
+    private async Task CatchUpAsync(TimeSpan patience, CancellationToken cancellationToken)
     {
-        if (_conversation.Transcript is { } path && path == _reading) _conversation.Lines(Fresh(path), output);
-    }
-
-    // The whole lines appended since the last look.
-    private List<string> Fresh(string path)
-    {
-        var lines = new List<string>();
+        if (!await _files.WaitAsync(patience, cancellationToken).ConfigureAwait(false)) return;
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            // A file that became shorter is another file: it is read again from its start.
-            if (stream.Length < _offset) _offset = 0;
-            if (stream.Length == _offset) return lines;
-            stream.Position = _offset;
-            var bytes = new byte[(int)Math.Min(MaximumReadBytes, stream.Length - _offset)];
-            stream.ReadExactly(bytes);
-            var end = Array.LastIndexOf(bytes, (byte)'\n');
-            if (end < 0)
+            long epoch;
+            string? path;
+            lock (_gate) (epoch, path) = (_conversation.Epoch, _conversation.Transcript);
+            if (path is null) return;
+            if (_unread == epoch)
             {
-                // A line longer than what is read at once is passed over.
-                if (bytes.Length == MaximumReadBytes) _offset += bytes.Length;
-                return lines;
+                // The record was not there when it was asked for: the host asks again once it is.
+                if (AppendedFile.Length(path) is null) return;
+                _unread = -1;
+                Carry(epoch, _conversation.Reload);
+                return;
             }
-            _offset += end + 1;
-            lines.AddRange(Encoding.UTF8.GetString(bytes, 0, end).Split('\n'));
+            // Before the record was read, everything in the file is a part of it.
+            if (_file is null || _fileEpoch != epoch) return;
+            var read = _file.Fresh();
+            if (read.State == AppendedState.Rewritten) Carry(epoch, _conversation.Rewritten);
+            else if (read.Lines.Count > 0) Carry(epoch, output => _conversation.Lines(read.Lines, output));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-        return lines;
+        finally { _files.Release(); }
     }
 
-    // The last lines of the transcript, for the record, and whether older ones were left out.
-    private static (List<string> Lines, bool Cut) Tail(string path)
+    // The last rows of the transcript, for the host. What is appended is told from exactly there on.
+    private void Record(TerminalAgent agent, string command, int count)
     {
-        try
+        long epoch;
+        string? path;
+        bool recorded;
+        lock (_gate) (epoch, path, recorded) = (_conversation.Epoch, _conversation.Transcript, _conversation.Recorded);
+        var file = path is null ? null : new AppendedFile(path, MaximumReadBytes);
+        var read = file?.Record() ?? new AppendedLines(AppendedState.Missing, []);
+        // A conversation that was just started has no file until its first message. One that goes on has one.
+        if (read.State == AppendedState.Unreadable || (read.State == AppendedState.Missing && recorded))
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var cut = stream.Length > MaximumReadBytes;
-            stream.Position = cut ? stream.Length - MaximumReadBytes : 0;
-            var bytes = new byte[(int)(stream.Length - stream.Position)];
-            stream.ReadExactly(bytes);
-            var end = Array.LastIndexOf(bytes, (byte)'\n');
-            if (end < 0) return ([], cut);
-            // What starts in the middle of a line is not a line.
-            var start = cut ? Array.IndexOf(bytes, (byte)'\n') + 1 : 0;
-            return (start > end ? [] : [.. Encoding.UTF8.GetString(bytes, start, end - start).Split('\n')], cut);
+            _unread = epoch;
+            Result(agent, command, new JsonObject { ["status"] = "failed", ["reason"] = "unreadable" });
+            return;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return ([], false); }
+        lock (_gate)
+        {
+            // Another conversation asked for its own.
+            if (_conversation.Epoch != epoch) { Result(agent, command, new JsonObject { ["status"] = "failed", ["reason"] = "changed" }); return; }
+            (_file, _fileEpoch) = (file, epoch);
+            var entries = _conversation.Record(read.Lines);
+            var rows = new JsonArray();
+            foreach (var entry in entries.Skip(Math.Max(0, entries.Count - count)).ToArray())
+            {
+                entries.Remove(entry);
+                rows.Add(entry);
+            }
+            Result(agent, command, new JsonObject { ["status"] = "ok", ["entries"] = rows, ["more"] = read.Cut || entries.Count > 0 });
+        }
     }
+
+    private ClaudeOutput Carry(Action<ClaudeOutput> read)
+    {
+        lock (_gate)
+        {
+            var output = new ClaudeOutput();
+            read(output);
+            CarryOut(output);
+            return output;
+        }
+    }
+
+    // What a file held is told of the conversation it was read for.
+    private void Carry(long epoch, Action<ClaudeOutput> read) => Carry(output =>
+    {
+        if (_conversation.Epoch == epoch) read(output);
+    });
 
     private void CarryOut(ClaudeOutput output)
     {
-        if (output.Reopened)
-        {
-            // What the file holds now is the record; what is appended from here on is told as it comes.
-            _reading = _conversation.Transcript;
-            try { _offset = _reading is not null && File.Exists(_reading) ? new FileInfo(_reading).Length : 0; }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { _offset = 0; }
-        }
-        foreach (var (question, decision) in output.Decisions)
-        {
-            if (_held.TryRemove(question, out var waiting)) waiting.TrySetResult(decision);
-        }
         var agent = _agent.Task.IsCompletedSuccessfully ? _agent.Task.Result : null;
         if (agent is null) return;
         if (output.Events.Count > 0)
@@ -400,6 +388,15 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
             using var document = JsonDocument.Parse(events.ToJsonString());
             agent.Accept(document.RootElement);
         }
+        foreach (var question in output.Settled)
+        {
+            if (_held.TryRemove(question, out var waiting)) waiting.TrySetResult(null);
+        }
+        foreach (var (question, decision, command) in output.Decisions)
+        {
+            // The request says what came of it. One that is gone was answered elsewhere.
+            if (!_held.TryRemove(question, out var waiting) || !waiting.TrySetResult((decision, command))) Result(agent, command, new JsonObject { ["status"] = "refused", ["reason"] = "not_asked" });
+        }
         foreach (var (command, result) in output.Results) Result(agent, command, result);
     }
 
@@ -409,7 +406,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         agent.Result(command, document.RootElement);
     }
 
-    private static void Answer(HttpListenerContext context, int status, string body = "{}")
+    private static bool Answer(HttpListenerContext context, int status, string body = "{}")
     {
         try
         {
@@ -419,14 +416,19 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
             context.Response.ContentLength64 = bytes.Length;
             context.Response.OutputStream.Write(bytes);
             context.Response.Close();
+            return true;
         }
         catch (Exception exception) when (exception is IOException or HttpListenerException or ObjectDisposedException or InvalidOperationException)
         {
             // Claude Code went away before its answer.
+            return false;
         }
     }
 
-    /// <summary>Closes the address and deletes the file of the hooks. Every caller waits for the same end.</summary>
+    private static string? Text(JsonElement item, string name)
+        => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    /// <summary>Closes the address and deletes the folder of the launch. Every caller waits for the same end.</summary>
     public ValueTask DisposeAsync()
     {
         Task cleanup;
@@ -440,9 +442,9 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         try { _listener.Close(); }
         catch (ObjectDisposedException) { }
         foreach (var waiting in _held.Values) waiting.TrySetResult(null);
-        if (_settings is null) return;
-        try { File.Delete(_settings); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        // A file that does not answer does not hold up the end of the application.
+        await Task.WhenAny(Task.WhenAll([.. _workers, _typing]), Task.Delay(EndPatience)).ConfigureAwait(false);
+        TerminalAgentAdapter.Discard(_private);
     }
 }
 
@@ -459,6 +461,9 @@ internal sealed record ClaudeCommand(string Name, string Description, string Hin
 /// </summary>
 internal static class ClaudeCommands
 {
+    /// <summary>The most files of a folder that are looked at.</summary>
+    internal const int MaximumFiles = 2000;
+
     /// <summary>Reads the commands of a folder and of the user, the folder first.</summary>
     internal static IReadOnlyList<ClaudeCommand> Read(string folder, int maximum)
         => Read(folder, Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") is { Length: > 0 } configured ? configured
@@ -476,12 +481,12 @@ internal static class ClaudeCommands
                 var commands = Path.Combine(root, "commands");
                 if (Directory.Exists(commands))
                 {
-                    foreach (var file in Directory.EnumerateFiles(commands, "*.md").Order(StringComparer.Ordinal)) Add(Path.GetFileNameWithoutExtension(file), file, skill: false);
+                    foreach (var file in Directory.EnumerateFiles(commands, "*.md").Take(MaximumFiles).Order(StringComparer.Ordinal)) Add(Path.GetFileNameWithoutExtension(file), file, skill: false);
                 }
                 var skills = Path.Combine(root, "skills");
                 if (Directory.Exists(skills))
                 {
-                    foreach (var skill in Directory.EnumerateDirectories(skills).Order(StringComparer.Ordinal)) Add(Path.GetFileName(skill), Path.Combine(skill, "SKILL.md"), skill: true);
+                    foreach (var skill in Directory.EnumerateDirectories(skills).Take(MaximumFiles).Order(StringComparer.Ordinal)) Add(Path.GetFileName(skill), Path.Combine(skill, "SKILL.md"), skill: true);
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
@@ -490,13 +495,19 @@ internal static class ClaudeCommands
 
         void Add(string name, string file, bool skill)
         {
-            if (found.Count >= maximum || !File.Exists(file)) return;
-            var fields = Header(file);
+            if (found.Count >= maximum || Length(file) is not { } length) return;
+            var fields = length == 0 ? [] : Header(file);
             if (skill && fields.GetValueOrDefault("name") is { Length: > 0 } given) name = given;
             if (fields.GetValueOrDefault("user-invocable") == "false" || name.Length == 0 || name.Any(static letter => char.IsWhiteSpace(letter) || char.IsControl(letter)) || !names.Add(name)) return;
             var description = fields.GetValueOrDefault("description") ?? string.Empty;
             found.Add(new ClaudeCommand(name, description.Length > 200 ? description[..200] : description, fields.GetValueOrDefault("argument-hint") ?? string.Empty));
         }
+    }
+
+    private static long? Length(string file)
+    {
+        try { return AppendedFile.Length(file); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
     }
 
     // The fields a file starts with, between two lines of dashes: one per line, a name, a colon, a value.

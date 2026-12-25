@@ -463,6 +463,49 @@ public sealed class TerminalAgentTests
     }
 
     [TestMethod]
+    public async Task RowsThatGoBeforeWhatIsWrittenAreBoundedToo()
+    {
+        using var fixture = new Fixture();
+        await fixture.Open();
+        // An answer that is still written stays last: every recorded row goes before it.
+        fixture.Emit("{\"type\":\"message_start\",\"epoch\":1,\"live\":1,\"role\":\"assistant\",\"text\":\"writing\"}");
+        for (var index = 0; index < TerminalAgent.MaximumRows + 20; index++)
+            fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"u" + index + "\",\"role\":\"user\",\"text\":\"" + index + "\"}]}");
+        var (state, rows) = fixture.Agent.Read(0);
+        Assert.AreEqual(TerminalAgent.MaximumRows, rows.Length);
+        Assert.AreEqual("writing", rows[^1].Text);
+        Assert.AreEqual((TerminalAgent.MaximumRows + 19).ToString(System.Globalization.CultureInfo.InvariantCulture), rows[^2].Text);
+        Assert.IsTrue(state.More);
+        // All at once, in one request.
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[" + string.Join(',', Enumerable.Range(0, TerminalAgent.MaximumRows + 5).Select(static index => "{\"id\":\"v" + index + "\",\"role\":\"user\",\"text\":\"v\"}")) + ",{\"id\":\"w\",\"role\":\"assistant\",\"live\":1,\"text\":\"written\"}]}");
+        rows = fixture.Agent.Read(0).Rows;
+        Assert.AreEqual((TerminalAgent.MaximumRows, "written"), (rows.Length, rows[^1].Text));
+    }
+
+    [TestMethod]
+    public async Task AnAnswerIsUncertainWhenTheAgentTookItAndDidNotSayWhatItDid()
+    {
+        using var fixture = new Fixture();
+        var agent = fixture.Agent;
+        await fixture.Open();
+        string Asks(string id, string more = "") => "{\"type\":\"state\",\"epoch\":1,\"asking\":true,\"question\":{\"id\":\"" + id + "\",\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[{\"id\":\"o0\",\"label\":\"Red\"}" + more + "]}}";
+        fixture.Emit(Asks("q1"));
+        var generation = agent.State().Generation;
+        Assert.AreEqual(new AgentOption("o0", "Red"), agent.State().Question!.Options.Single());
+        Assert.AreEqual(new AgentSendResult("refused", "invalid"), await agent.AnswerAsync(generation, "q1", "Red"));
+
+        var answering = agent.AnswerAsync(generation, "q1", "o0");
+        await fixture.Take("answer");
+        fixture.Emit("{\"type\":\"closing\",\"epoch\":1}");
+        Assert.AreEqual("uncertain", (await answering).Status);
+
+        // A choice that cannot be shown whole is not offered: nothing of it is cut.
+        await fixture.Open(2);
+        fixture.Emit(Asks("q2", ",{\"id\":\"o1\",\"label\":\"" + new string('x', TerminalAgent.MaximumOptionText + 1) + "\"}").Replace("\"epoch\":1", "\"epoch\":2", StringComparison.Ordinal));
+        Assert.IsTrue(agent.State() is { State: "asking", Question: null });
+    }
+
+    [TestMethod]
     public async Task TheCommandsAreTheOnesTheAgentLists()
     {
         using var fixture = new Fixture();

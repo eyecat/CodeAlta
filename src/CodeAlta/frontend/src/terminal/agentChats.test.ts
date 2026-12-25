@@ -16,6 +16,7 @@ function host() {
   const asked: string[] = [];
   const answered: string[] = [];
   let answer: () => Promise<{ status: string; reason: string | null }> = async () => ({ status: "delivered", reason: null });
+  let reply: typeof answer = async () => ({ status: "answered", reason: null });
   const api = {
     available: async () => ({ status: "ok", agents: [{ id: "pi", name: "Pi", links: true }] }),
     start: async () => ({ status: "ok", terminal: "t1" }),
@@ -31,7 +32,7 @@ function host() {
       }
     })(),
     send: async (request: { terminal: string; launch: string; generation: number; text: string }) => { sent.push({ terminal: request.terminal, launch: request.launch, generation: request.generation, text: request.text }); return answer(); },
-    answer: async (request: { launch: string; generation: number; question: string; answer: string }) => { answered.push(`${request.launch}:${request.generation}:${request.question}:${request.answer}`); return { status: "answered", reason: null }; },
+    answer: async (request: { launch: string; generation: number; question: string; answer: string }) => { answered.push(`${request.launch}:${request.generation}:${request.question}:${request.answer}`); return reply(); },
     commands: async (request: { query: string; generation: number }) => { asked.push(`${request.generation}:${request.query}`); return { status: "ok", commands: [{ insert: "/skill:zebra", label: "skill:zebra", description: "" }] }; },
   } as unknown as AgentChatApi;
   const chats = createAgentChats(api, { set: () => null, clear: () => {} });
@@ -39,6 +40,7 @@ function host() {
   return {
     chats, sent, asked, answered,
     answers(next: typeof answer) { answer = next; },
+    replies(next: typeof answer) { reply = next; },
     async tell(id: string, event: TerminalAgentEvent) { pushes.get(id)!(event); await settle(); },
   };
 }
@@ -167,15 +169,20 @@ test("a message is sent once, whatever comes of it", async () => {
   assert.equal(chats.draft("t1").text, "");
 });
 
-test("an answer names the question the page shows and the conversation it was asked in", async () => {
-  const { chats, answered, tell } = host();
+test("an answer is for the question that was shown, whatever the agent asks by then", async () => {
+  const { chats, answered, tell, replies } = host();
   const release = chats.observe("t1");
   await settle();
-  await tell("t1", { reset: true, state: state(2, { state: "asking" }), rows: [] });
-  assert.equal(await chats.answer("t1", "allow"), null, "the agent asks in its Console only: there is nothing to answer here");
-  await tell("t1", { reset: false, state: state(2, { state: "asking", question: { id: "q7", kind: "permission", title: "Bash", text: "ls", options: [] } }), rows: [] });
-  assert.equal(await chats.answer("t1", "allow"), "answered");
+  const asks = (id: string, text: string) => state(2, { state: "asking", question: { id, kind: "permission", title: "Bash", text, options: [] } });
+  const shown = asks("q7", "ls");
+  await tell("t1", { reset: true, state: shown, rows: [] });
+  assert.equal(await chats.answer("t1", state(2, { state: "asking" }), "allow"), "refused", "the agent asks in its Console only: there is nothing to answer here");
+  // Another question, and another conversation, replaced the one the user read.
+  await tell("t1", { reset: true, state: { ...asks("q8", "rm -r ."), generation: 3 }, rows: [] });
+  assert.equal(await chats.answer("t1", shown, "allow"), "answered");
   assert.deepEqual(answered, ["launch-1:2:q7:allow"]);
+  replies(async () => { throw new Error("connection lost"); });
+  assert.equal(await chats.answer("t1", shown, "deny"), "uncertain", "an answer without a reply may have been given");
   release();
 });
 

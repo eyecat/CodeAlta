@@ -185,12 +185,16 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
       notify();
       return notice.status;
     },
-    /** Answers what the agent asks, for the question the page shows. The status the host gave, or null when nothing was asked. */
-    async answer(id: string, answer: string) {
-      const state = conversations.get(id)?.state, host = epoch;
-      if (!state?.question || !host) return null;
-      const reply = await api.answer({ expectedEpoch: host, terminal: id, launch: state.launch, generation: state.generation, question: state.question.id, answer }).catch(() => null);
-      return reply?.status ?? "refused";
+    /**
+     * Answers a question of the agent. The state is the one the question was shown with, not the one of this moment: what
+     * the user read is what is answered, and the host refuses it when the agent asks something else by now.
+     */
+    async answer(id: string, shown: TerminalAgentStateItem, answer: string) {
+      const host = epoch;
+      if (!shown.question || !host) return "refused";
+      // Without a reply the answer may have been given: it is not said to be refused.
+      const reply = await api.answer({ expectedEpoch: host, terminal: id, launch: shown.launch, generation: shown.generation, question: shown.question.id, answer }).catch(() => null);
+      return reply?.status ?? "uncertain";
     },
     /** The commands the running agent lists for what follows a slash; null when it gives no list. */
     async commands(id: string, query: string): Promise<readonly AgentCommandItem[] | null> {

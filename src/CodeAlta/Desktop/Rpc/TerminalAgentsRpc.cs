@@ -187,7 +187,7 @@ internal sealed class TerminalAgentsService
         => new(agent.Adapter.Id, agent.Adapter.Name, state.Launch, checked((int)state.Generation), state.State, state.Linked, state.Consistent, state.SessionId, state.Model,
             state.ProcessId, state.ProcessStarted.ToString(System.Globalization.CultureInfo.InvariantCulture), state.More, checked((int)state.CommandsRevision),
             [.. agent.Adapter.Capabilities(state).Select(static capability => new TerminalAgentCapability(capability.Id, capability.State, capability.Reason))],
-            state.Question is { } question ? new TerminalAgentQuestion(question.Id, question.Kind, question.Title, question.Text, [.. question.Options]) : null);
+            state.Question is { } question ? new TerminalAgentQuestion(question.Id, question.Kind, question.Title, question.Text, [.. question.Options.Select(static option => new TerminalAgentAnswerOption(option.Id, option.Label))]) : null);
 
     private string? Refuse(string? expectedEpoch)
         => _agents is null ? "unavailable" : string.Equals(expectedEpoch, _epoch, StringComparison.Ordinal) ? null : "stale_epoch";
@@ -272,11 +272,16 @@ internal sealed record TerminalAgentStateItem(string Agent, string Name, string 
 
 /// <summary>Something the agent asks, which Chat can answer.</summary>
 /// <param name="Id">What names the question for its answer.</param>
-/// <param name="Kind"><c>permission</c>: answered <c>allow</c> or <c>deny</c>. <c>choice</c>: answered with one of <paramref name="Options"/>.</param>
+/// <param name="Kind"><c>permission</c>: answered <c>allow</c> or <c>deny</c>. <c>choice</c>: answered with the identifier of one of <paramref name="Options"/>.</param>
 /// <param name="Title">What it is about.</param>
 /// <param name="Text">What is asked.</param>
-/// <param name="Options">The answers of a choice, as the agent words them.</param>
-internal sealed record TerminalAgentQuestion(string Id, string Kind, string Title, string Text, string[] Options);
+/// <param name="Options">The answers of a choice.</param>
+internal sealed record TerminalAgentQuestion(string Id, string Kind, string Title, string Text, TerminalAgentAnswerOption[] Options);
+
+/// <summary>An answer of a choice.</summary>
+/// <param name="Id">What names it when it is chosen.</param>
+/// <param name="Label">What it says, as the agent words it.</param>
+internal sealed record TerminalAgentAnswerOption(string Id, string Label);
 
 /// <summary>An answer to what an agent asks.</summary>
 /// <param name="ExpectedEpoch">The host epoch the page read.</param>
@@ -284,7 +289,7 @@ internal sealed record TerminalAgentQuestion(string Id, string Kind, string Titl
 /// <param name="Launch">The start of the program the question was shown for.</param>
 /// <param name="Generation">The conversation the question was shown in.</param>
 /// <param name="Question">The question.</param>
-/// <param name="Answer"><c>allow</c> or <c>deny</c>, or the option of a choice.</param>
+/// <param name="Answer"><c>allow</c> or <c>deny</c>, or the identifier of the option of a choice.</param>
 internal sealed record TerminalAgentAnswerRequest(string? ExpectedEpoch, string? Terminal, string? Launch, int Generation, string? Question, string? Answer);
 
 /// <summary>A tool call of a message.</summary>

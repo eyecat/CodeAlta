@@ -95,6 +95,39 @@ internal abstract class TerminalAgentAdapter
         }
     }
 
+    /// <summary>Makes a folder only this user can enter, for the files of one launch.</summary>
+    /// <returns>The path of the folder, or null when it could not be made.</returns>
+    protected static string? PrivateFolder(string? folder, string name)
+    {
+        if (folder is null) return null;
+        try
+        {
+            var path = Path.Combine(folder, name);
+            if (OperatingSystem.IsWindows()) Directory.CreateDirectory(path);
+            else
+            {
+                Directory.CreateDirectory(folder);
+                Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+            return path;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Deletes the folder of a launch. A program that still runs for a moment writes nothing there again: it is given
+    /// files in the folder, and makes none.
+    /// </summary>
+    internal static void Discard(string? folder)
+    {
+        if (folder is null) return;
+        try { Directory.Delete(folder, recursive: true); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+    }
+
     /// <summary>Reads a file packaged with the application for an adapter.</summary>
     protected static string Embedded(string name)
     {
@@ -305,13 +338,16 @@ internal sealed class ClaudeTerminalAgentAdapter : TerminalAgentAdapter
     /// <inheritdoc />
     public override bool Links => true;
 
-    private static string? SettingsPath(AgentLaunch launch) => launch.Resources is null ? null : Path.Combine(launch.Resources, "claude-" + launch.Launch + ".json");
+    private static string FolderName(AgentLaunch launch) => "claude-" + launch.Launch;
 
     /// <inheritdoc />
     public override ITerminalAgentRelay? Relay(AgentLaunch launch)
     {
         ArgumentNullException.ThrowIfNull(launch);
-        return launch.Token is null || launch.Resources is null ? null : ClaudeLink.Start(launch.Folder, launch.Token, SettingsPath(launch));
+        if (launch.Token is null || PrivateFolder(launch.Resources, FolderName(launch)) is not { } folder) return null;
+        if (ClaudeLink.Start(launch.Folder, launch.Token, folder) is { } link) return link;
+        Discard(folder);
+        return null;
     }
 
     /// <inheritdoc />
@@ -319,9 +355,10 @@ internal sealed class ClaudeTerminalAgentAdapter : TerminalAgentAdapter
     {
         ArgumentNullException.ThrowIfNull(launch);
         var arguments = new List<string>();
-        // Without the file of the hooks, Claude Code starts as it would in any terminal: Console only.
-        if (launch.Token is not null && launch.LinkUrl is { } url && url.StartsWith("http://127.0.0.1:", StringComparison.Ordinal)
-            && Private(launch.Resources, Path.GetFileName(SettingsPath(launch)!), Settings(url + "/hook", launch.Token)) is { } settings)
+        // Without the link or its files, Claude Code starts as it would in any terminal: Console only.
+        if (launch.Token is not null && launch.LinkUrl is { } url && url.StartsWith("http://127.0.0.1:", StringComparison.Ordinal) && url.EndsWith(ClaudeLink.HookPath, StringComparison.Ordinal)
+            && launch.Resources is not null && Path.Combine(launch.Resources, FolderName(launch)) is var folder
+            && Private(folder, "curl.conf", Request(url, launch.Token)) is { } request && Private(folder, "settings.json", Settings(url, launch.Token, request)) is { } settings)
         {
             arguments.AddRange(["--settings", settings]);
         }
@@ -329,11 +366,18 @@ internal sealed class ClaudeTerminalAgentAdapter : TerminalAgentAdapter
     }
 
     /// <summary>
-    /// The settings of one launch: hooks only, added to those of the user. The credential is in this file, which
-    /// only the user reads and which is deleted with the launch, and not in the environment, which every tool Claude
-    /// Code runs is given.
+    /// The request of a hook that is a command, as curl reads it from a file: the arguments of a process can be read
+    /// by others for as long as it runs. It is made to the loopback itself, whatever proxy is configured.
     /// </summary>
-    internal static string Settings(string url, string token)
+    internal static string Request(string url, string token)
+        => $"url = \"{url}\"\nnoproxy = \"*\"\nheader = \"Authorization: Bearer {token}\"\nheader = \"Content-Type: application/json\"\ndata-binary = \"@-\"\nmax-time = 5\nsilent\n";
+
+    /// <summary>
+    /// The settings of one launch: hooks only, added to those of the user. The credential is in files which only the
+    /// user reads and which are deleted with the launch, and not in the environment, which every tool Claude Code
+    /// runs is given, nor in the arguments of a command.
+    /// </summary>
+    internal static string Settings(string url, string token, string request)
     {
         var hooks = new System.Text.Json.Nodes.JsonObject();
         foreach (var name in PostedHooks)
@@ -342,12 +386,12 @@ internal sealed class ClaudeTerminalAgentAdapter : TerminalAgentAdapter
             if (name == "PermissionRequest") hook["timeout"] = ClaudeLink.QuestionPatience + 60;
             hooks[name] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject { ["hooks"] = new System.Text.Json.Nodes.JsonArray(hook) });
         }
-        // The token is 64 letters of hexadecimal and the address is the loopback: nothing in the command needs quoting beyond this.
-        var command = $"curl -s -m 5 -X POST -H \"Authorization: Bearer {token}\" -H \"Content-Type: application/json\" --data-binary @- {url}";
+        // The configuration of curl of the user is not read (-q, which has to come first): it could name a proxy or a log.
+        var path = OperatingSystem.IsWindows() ? "\"" + request.Replace('\\', '/') + "\"" : "'" + request.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
         foreach (var name in (ReadOnlySpan<string>)["SessionStart", "SessionEnd"])
         {
             hooks[name] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject
-                { ["hooks"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject { ["type"] = "command", ["command"] = command, ["timeout"] = 10 }) });
+                { ["hooks"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject { ["type"] = "command", ["command"] = "curl -q -K " + path, ["timeout"] = 10 }) });
         }
         return new System.Text.Json.Nodes.JsonObject { ["hooks"] = hooks }.ToJsonString();
     }
@@ -407,18 +451,14 @@ internal sealed class AntigravityTerminalAgentAdapter : TerminalAgentAdapter
     /// <inheritdoc />
     public override bool Links => true;
 
-    private static string? LogPath(AgentLaunch launch) => launch.Resources is null ? null : Path.Combine(launch.Resources, "agy-" + launch.Launch + ".log");
-
-    private static string StatePath(string log) => Path.ChangeExtension(log, ".state");
+    private static string FolderName(AgentLaunch launch) => "agy-" + launch.Launch;
 
     /// <inheritdoc />
     public override ITerminalAgentRelay? Relay(AgentLaunch launch)
     {
         ArgumentNullException.ThrowIfNull(launch);
-        if (launch.Token is null || LogPath(launch) is not { } log) return null;
-        try { Directory.CreateDirectory(launch.Resources!); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
-        return AntigravityLink.Start(launch.Launch, launch.Folder, launch.Token, log, StatePath(log));
+        // The program writes its log, which has the messages of the user in it, for everyone to read: only this user enters its folder.
+        return launch.Token is null || PrivateFolder(launch.Resources, FolderName(launch)) is not { } folder ? null : AntigravityLink.Start(launch.Folder, launch.Token, folder);
     }
 
     /// <inheritdoc />
@@ -428,10 +468,11 @@ internal sealed class AntigravityTerminalAgentAdapter : TerminalAgentAdapter
         var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
         var arguments = new List<string>();
         // Without the link, the program starts as it would in any terminal: Console only.
-        if (launch.Token is not null && launch.LinkUrl is { } url && url.StartsWith("antigravity:", StringComparison.Ordinal) && LogPath(launch) is { } log)
+        if (launch.Token is not null && launch.LinkUrl is { } url && url.StartsWith(AntigravityLink.Scheme, StringComparison.Ordinal) && launch.Resources is not null)
         {
             // Both are what the program documents: a log of its own, and settings for this launch that are not saved.
-            arguments.AddRange(["--log-file", log, "--settings", AntigravityLink.Settings(StatePath(log))]);
+            var folder = Path.Combine(launch.Resources, FolderName(launch));
+            arguments.AddRange(["--log-file", Path.Combine(folder, AntigravityLink.LogName), "--settings", AntigravityLink.Settings(Path.Combine(folder, AntigravityLink.StateName))]);
             environment[TokenVariable] = launch.Token;
         }
         return new TerminalProgram(launch.Executable, arguments, environment);
@@ -450,7 +491,7 @@ internal sealed class AntigravityTerminalAgentAdapter : TerminalAgentAdapter
         var changing = state.State == "changing";
         var asking = state.State == "asking";
         // A version whose server was not run is read from what it documents, which tells less.
-        var documented = AntigravityLink.RouteOf(state.Launch) == AntigravityLink.Route.Documented;
+        var documented = state.Limited;
         AgentCapability Now(string id, string? blocked = null)
             => changing ? new(id, AgentCapabilities.TemporarilyUnavailable, "changing") : blocked is not null ? new(id, AgentCapabilities.TemporarilyUnavailable, blocked) : new(id, AgentCapabilities.Supported);
         AgentCapability Served(string id) => documented ? new(id, AgentCapabilities.Unavailable, "version") : Now(id);

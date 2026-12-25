@@ -81,16 +81,22 @@ internal sealed class AgentRow
 /// <param name="Reset">The revision at which the rows were last replaced as a whole.</param>
 /// <param name="CommandsRevision">Changes when the agent says its commands changed.</param>
 /// <param name="Question">What the agent asks now, when it says what and can be answered from the host; null otherwise.</param>
+/// <param name="Limited">Whether this version of the agent is read from less than its adapter can use.</param>
 internal sealed record AgentState(string Launch, long Generation, string State, bool Linked, bool Consistent, string? SessionId, string? Model,
-    int ProcessId, long ProcessStarted, bool More, long Revision, long Reset, long CommandsRevision, AgentQuestion? Question = null);
+    int ProcessId, long ProcessStarted, bool More, long Revision, long Reset, long CommandsRevision, AgentQuestion? Question = null, bool Limited = false);
 
 /// <summary>Something the agent asks the user, which the host can answer for the user.</summary>
 /// <param name="Id">What names the question for its answer.</param>
 /// <param name="Kind"><c>permission</c> (allowed or denied) or <c>choice</c> (one of <paramref name="Options"/>).</param>
 /// <param name="Title">What it is about: the tool that asks to run, the heading of a choice.</param>
 /// <param name="Text">What is asked: what the tool would do, the question.</param>
-/// <param name="Options">The answers of a choice, as the agent words them.</param>
-internal sealed record AgentQuestion(string Id, string Kind, string Title, string Text, IReadOnlyList<string> Options);
+/// <param name="Options">The answers of a choice.</param>
+internal sealed record AgentQuestion(string Id, string Kind, string Title, string Text, IReadOnlyList<AgentOption> Options);
+
+/// <summary>An answer of a choice.</summary>
+/// <param name="Id">What names it when it is chosen.</param>
+/// <param name="Label">What it says, as the agent words it.</param>
+internal sealed record AgentOption(string Id, string Label);
 
 /// <summary>What came of sending a message to an agent.</summary>
 /// <param name="Status"><c>delivered</c>, <c>queued</c>, <c>refused</c>, <c>uncertain</c> or <c>failed</c>.</param>
@@ -120,8 +126,11 @@ internal sealed class TerminalAgent
     internal static readonly TimeSpan CommandPatience = TimeSpan.FromSeconds(20);
     /// <summary>How long the request of an agent that waits for commands is held.</summary>
     internal static readonly TimeSpan PollHold = TimeSpan.FromSeconds(25);
-    /// <summary>The most answers of a choice, and the most characters of what is asked, that are kept.</summary>
-    internal const int MaximumOptions = 8, MaximumQuestionText = 4 * 1024;
+    /// <summary>
+    /// The most answers of a choice, and the most characters of one, of a heading and of what is asked. A question
+    /// that is longer is never cut: Chat does not offer to answer what it cannot show whole.
+    /// </summary>
+    internal const int MaximumOptions = 8, MaximumOptionText = 400, MaximumQuestionText = 16 * 1024;
     /// <summary>The most commands that wait for an agent.</summary>
     internal const int MaximumPendingCommands = 64;
 
@@ -143,7 +152,7 @@ internal sealed class TerminalAgent
     private TaskCompletionSource _wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private string? _secret;
     private long _sequence, _generation = 1, _revision = 1, _reset = 1, _commandsRevision = 1, _epoch = -1;
-    private bool _open, _consistent, _busy, _asking, _more, _ended;
+    private bool _open, _consistent, _busy, _asking, _more, _ended, _limited;
     private AgentQuestion? _question;
     private long _loadingGeneration;
     private int _loadFailures;
@@ -210,22 +219,37 @@ internal sealed class TerminalAgent
         }
     }
 
-    /// <summary>Types in the terminal of the agent, for an agent that takes what the user says nowhere else.</summary>
-    /// <returns>False when the program has ended or is another one, or when too much is already waiting for it.</returns>
-    internal bool Type(string text) => ProcessIsTheSame() && _terminal.Write(text);
-
-    /// <summary>How many times the screen of the terminal shows one of some texts, a text cut by the edge of the screen included.</summary>
-    internal int Shows(params ReadOnlySpan<string> texts)
+    /// <summary>Pastes a message in the editor of the agent, for an agent that takes what the user says nowhere else.</summary>
+    /// <param name="paste">What is written.</param>
+    /// <param name="mark">The mark of the prompt of the agent.</param>
+    /// <param name="before">What the editor showed before.</param>
+    /// <param name="typed">Counts what was typed in the terminal, the paste included.</param>
+    /// <returns>Null when it was written; why it was not otherwise.</returns>
+    internal string? Paste(string paste, char mark, out AgentEditor? before, out long typed)
     {
-        var screen = string.Concat(_terminal.ReadScreen().Rows.Select(static row => row.TrimEnd()));
-        var count = 0;
-        foreach (var text in texts)
-        {
-            if (text.Length == 0) continue;
-            for (var at = screen.IndexOf(text, StringComparison.Ordinal); at >= 0; at = screen.IndexOf(text, at + text.Length, StringComparison.Ordinal)) count++;
-        }
-        return count;
+        AgentEditor? editor = null;
+        typed = 0;
+        if (!ProcessIsTheSame()) { before = null; return "terminal"; }
+        var written = _terminal.WriteWhen(paste, null, screen => (editor = AgentEditor.Read(screen, mark, pasted: false)) is { AtStart: true }, out typed);
+        before = editor;
+        return written ? null : editor is { AtStart: false } ? "editor_in_use" : "not_at_prompt";
     }
+
+    /// <summary>Presses a key once the editor of the agent holds a message that was pasted, and nothing else.</summary>
+    /// <param name="key">The key.</param>
+    /// <param name="mark">The mark of the prompt of the agent.</param>
+    /// <param name="message">The message.</param>
+    /// <param name="before">What the editor showed before the paste.</param>
+    /// <param name="typed">What <see cref="Paste"/> counted.</param>
+    internal AgentTyping Press(string key, char mark, string message, AgentEditor before, long typed)
+    {
+        if (!ProcessIsTheSame()) return AgentTyping.Interfered;
+        if (_terminal.WriteWhen(key, typed, screen => AgentEditor.Read(screen, mark, pasted: true)?.Holds(message, before) == true, out var now)) return AgentTyping.Written;
+        return now == typed ? AgentTyping.NotWritten : AgentTyping.Interfered;
+    }
+
+    /// <summary>The editor the agent shows now, or null when it shows something else.</summary>
+    internal AgentEditor? Editor(char mark) => AgentEditor.Read(_terminal.ReadScreen(), mark, pasted: false);
 
     /// <summary>Whether the program asked to be told a paste from typing, as one that takes input does.</summary>
     internal bool TellsPastes() => _terminal.TellsPastes();
@@ -265,7 +289,7 @@ internal sealed class TerminalAgent
         var linked = _secret is not null && !_ended && _time.GetElapsedTime(_linkSeen) < PollHold + TimeSpan.FromSeconds(15);
         var state = _ended ? "ended" : _secret is null ? "starting" : !linked ? "unknown" : !_open ? "changing" : _asking ? "asking" : _busy ? "working" : "idle";
         return new AgentState(Launch, _generation, state, linked, _consistent && _open, _sessionId, _model, ProcessId, ProcessStarted, _more, _revision, _reset, _commandsRevision,
-            state == "asking" ? _question : null);
+            state == "asking" ? _question : null, _limited);
     }
 
     /// <summary>What the agent gives now, each capability on its own.</summary>
@@ -413,6 +437,7 @@ internal sealed class TerminalAgent
             _busy = Flag(item, "busy");
             _asking = Flag(item, "asking");
             _question = _asking ? QuestionOf(item) : null;
+            _limited = Flag(item, "limited");
             _model = ModelOf(item);
             _loadFailures = 0;
             _rows.Clear();
@@ -485,7 +510,7 @@ internal sealed class TerminalAgent
                 if (shown is null)
                 {
                     shown = new AgentRow { Key = "l:" + live.ToString(System.Globalization.CultureInfo.InvariantCulture), Role = role, Live = live, Provisional = true };
-                    AddLocked(shown);
+                    _rows.Add(shown);
                 }
                 if (!shown.Provisional) break; // already recorded: a late state of its writing changes nothing
                 SetText(shown, Text(item, "text") ?? string.Empty, next);
@@ -499,7 +524,7 @@ internal sealed class TerminalAgent
                 if (tool is null)
                 {
                     tool = new AgentRow { Key = "t:" + call, Role = "tool", ToolCallId = call, ToolName = Text(item, "name"), Provisional = true };
-                    AddLocked(tool);
+                    _rows.Add(tool);
                 }
                 if (!tool.Provisional) break;
                 tool.Running = type == "tool_start";
@@ -537,6 +562,7 @@ internal sealed class TerminalAgent
                 }
                 break;
         }
+        TrimLocked(next);
     }
 
     // A recorded entry takes the place of the row that showed it while it was written. The two are paired by what
@@ -581,7 +607,7 @@ internal sealed class TerminalAgent
         // what the message led to.
         var at = _rows.Count;
         while (at > 0 && _rows[at - 1] is { Provisional: true, EntryId: null } last && (last.Role != "tool" || last.Running)) at--;
-        if (at == _rows.Count) AddLocked(row);
+        if (at == _rows.Count) _rows.Add(row);
         else
         {
             _rows.Insert(at, row);
@@ -595,15 +621,15 @@ internal sealed class TerminalAgent
 
     private int _olderAt;
 
-    private void AddLocked(AgentRow row)
+    // The oldest rows go, wherever the new ones were put: the page asks for them again from the agent. It is done once
+    // everything that was told together is in its place.
+    private void TrimLocked(long revision)
     {
-        _rows.Add(row);
         if (_rows.Count <= MaximumRows) return;
-        // The oldest rows go: the page asks for them again from the agent.
         _rows.RemoveRange(0, _rows.Count - MaximumRows);
         _more = true;
-        _reset = _revision + 1;
-        foreach (var kept in _rows) kept.Revision = _revision + 1;
+        _reset = revision;
+        foreach (var kept in _rows) kept.Revision = revision;
     }
 
     private static void SetText(AgentRow row, string text, long revision)
@@ -660,6 +686,7 @@ internal sealed class TerminalAgent
                 _more = Flag(done.Result, "more");
                 _reset = next;
                 foreach (var row in _rows) (row.Revision, row.SinceLoad) = (next, false);
+                TrimLocked(next);
                 _consistent = true;
                 changed = true;
             }
@@ -775,8 +802,8 @@ internal sealed class TerminalAgent
     /// <summary>Answers what the agent asks, for the user who chose the answer in Chat.</summary>
     /// <param name="generation">The conversation the question was shown in.</param>
     /// <param name="question">The question, as the state named it.</param>
-    /// <param name="answer"><c>allow</c> or <c>deny</c> for a permission; the option, in its words, for a choice.</param>
-    /// <returns><c>answered</c>, or <c>refused</c> with why: nothing is answered twice, and nothing the agent no longer asks.</returns>
+    /// <param name="answer"><c>allow</c> or <c>deny</c> for a permission; the identifier of the option for a choice.</param>
+    /// <returns><c>answered</c>, or <c>refused</c> with why: nothing is answered twice, and nothing the agent no longer asks; <c>uncertain</c> when nobody knows whether the agent took the answer.</returns>
     public async Task<AgentSendResult> AnswerAsync(long generation, string question, string answer)
     {
         ArgumentNullException.ThrowIfNull(question);
@@ -789,16 +816,20 @@ internal sealed class TerminalAgent
             if (generation != _generation || !_open) return new("refused", "stale");
             // Only what is asked now, and only with an answer it offers.
             if (!_asking || _question is not { } asked || asked.Id != question) return new("refused", "not_asked");
-            if (asked.Kind == "choice" ? !asked.Options.Contains(answer) : answer is not ("allow" or "deny")) return new("refused", "invalid");
+            if (asked.Kind == "choice" ? !asked.Options.Any(option => option.Id == answer) : answer is not ("allow" or "deny")) return new("refused", "invalid");
             if (!ProcessIsTheSame()) return new("refused", "process_changed");
             task = EnqueueLocked(new JsonObject { ["type"] = "answer", ["epoch"] = _epoch, ["question"] = question, ["answer"] = answer });
         }
         try
         {
             var result = await task.ConfigureAwait(false);
-            return new(Text(result, "status") == "answered" ? "answered" : "refused", Text(result, "reason"));
+            return new(Text(result, "status") is "answered" or "refused" ? Text(result, "status")! : "uncertain", Text(result, "reason"));
         }
-        catch (TimeoutException) { return new("refused", "no_answer"); }
+        catch (TimeoutException exception)
+        {
+            // As for a message: an answer the agent never took was not given, one it took may have been.
+            return exception.Message == "not_sent" ? new("refused", "not_linked") : new("uncertain", "no_answer");
+        }
         catch (InvalidOperationException exception) { return new("refused", exception.Message); }
     }
 
@@ -865,19 +896,22 @@ internal sealed class TerminalAgent
     private static AgentQuestion? QuestionOf(JsonElement item)
     {
         if (!item.TryGetProperty("question", out var question) || question.ValueKind != JsonValueKind.Object || Text(question, "id") is not { Length: > 0 and <= 128 } id) return null;
-        var options = new List<string>();
+        var options = new List<AgentOption>();
+        var whole = true;
         if (question.TryGetProperty("options", out var given) && given.ValueKind == JsonValueKind.Array)
         {
-            foreach (var option in given.EnumerateArray().Take(MaximumOptions))
+            foreach (var option in given.EnumerateArray())
             {
-                if (option.ValueKind == JsonValueKind.String && option.GetString() is { Length: > 0 } label) options.Add(Clip(label, 200));
+                if (Text(option, "id") is { Length: > 0 and <= 128 } named && Text(option, "label") is { Length: > 0 and <= MaximumOptionText } label && options.Count < MaximumOptions && !options.Exists(known => known.Id == named))
+                    options.Add(new AgentOption(named, label));
+                else whole = false;
             }
         }
+        var (title, text) = (Text(question, "title") ?? string.Empty, Text(question, "text") ?? string.Empty);
         var kind = Text(question, "kind") == "choice" ? "choice" : "permission";
-        return kind == "choice" && options.Count == 0 ? null : new AgentQuestion(id, kind, Clip(Text(question, "title") ?? string.Empty, 200), Clip(Text(question, "text") ?? string.Empty, MaximumQuestionText), options);
+        return !whole || title.Length > MaximumOptionText || text.Length == 0 || text.Length > MaximumQuestionText || (kind == "choice" && options.Count == 0) ? null
+            : new AgentQuestion(id, kind, title, text, options);
     }
-
-    private static string Clip(string text, int maximum) => text.Length <= maximum ? text : text[..maximum];
 
     private static string? ModelOf(JsonElement item)
         => item.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object ? Text(model, "id") : null;
