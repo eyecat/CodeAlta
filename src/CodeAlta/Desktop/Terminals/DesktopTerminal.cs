@@ -182,6 +182,12 @@ internal sealed class DesktopTerminal : IDisposable
         }
     }
 
+    /// <summary>Whether the program asked to be told a paste from typing.</summary>
+    public bool TellsPastes()
+    {
+        lock (_gate) return _screen.Has(2004);
+    }
+
     /// <summary>Sends text to the program as its keyboard would.</summary>
     /// <returns>False when the program has ended, or when too much is already waiting for it.</returns>
     public bool Write(string text)

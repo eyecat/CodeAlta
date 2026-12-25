@@ -198,6 +198,26 @@ internal sealed class TerminalAgent
         }
     }
 
+    /// <summary>Types in the terminal of the agent, for an agent that takes what the user says nowhere else.</summary>
+    /// <returns>False when the program has ended or is another one, or when too much is already waiting for it.</returns>
+    internal bool Type(string text) => ProcessIsTheSame() && _terminal.Write(text);
+
+    /// <summary>How many times the screen of the terminal shows one of some texts, a text cut by the edge of the screen included.</summary>
+    internal int Shows(params ReadOnlySpan<string> texts)
+    {
+        var screen = string.Concat(_terminal.ReadScreen().Rows.Select(static row => row.TrimEnd()));
+        var count = 0;
+        foreach (var text in texts)
+        {
+            if (text.Length == 0) continue;
+            for (var at = screen.IndexOf(text, StringComparison.Ordinal); at >= 0; at = screen.IndexOf(text, at + text.Length, StringComparison.Ordinal)) count++;
+        }
+        return count;
+    }
+
+    /// <summary>Whether the program asked to be told a paste from typing, as one that takes input does.</summary>
+    internal bool TellsPastes() => _terminal.TellsPastes();
+
     /// <summary>Whether the process the host started is the one that runs now: same identifier, same start.</summary>
     internal bool ProcessIsTheSame()
     {
@@ -492,8 +512,9 @@ internal sealed class TerminalAgent
                         fresh.Clear();
                         moved = true;
                     }
-                    if (moved)
+                    if (moved || _inserted)
                     {
+                        _inserted = false;
                         // The page adds rows at the end: an order that changed is told as a whole.
                         _reset = next;
                         foreach (var row in _rows) row.Revision = next;
@@ -539,10 +560,23 @@ internal sealed class TerminalAgent
 
     private AgentRow Insert(AgentRow row, bool append)
     {
-        if (append) AddLocked(row);
-        else _rows.Insert(_olderAt++, row);
+        if (!append) { _rows.Insert(_olderAt++, row); return row; }
+        // The record is in the order of the conversation. What is still being written or still runs at the end is
+        // recorded after this row, so this row goes before it: an agent may record a message later than it shows
+        // what the message led to.
+        var at = _rows.Count;
+        while (at > 0 && _rows[at - 1] is { Provisional: true, EntryId: null } last && (last.Role != "tool" || last.Running)) at--;
+        if (at == _rows.Count) AddLocked(row);
+        else
+        {
+            _rows.Insert(at, row);
+            _inserted = true;
+        }
         return row;
     }
+
+    // Whether a row was recorded before rows that were already there: the page then needs the rows as a whole.
+    private bool _inserted;
 
     private int _olderAt;
 

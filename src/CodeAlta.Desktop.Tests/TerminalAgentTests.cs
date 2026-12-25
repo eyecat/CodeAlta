@@ -222,6 +222,27 @@ public sealed class TerminalAgentTests
     }
 
     [TestMethod]
+    public async Task AMessageRecordedAfterWhatItLedToWasShownGoesBeforeIt()
+    {
+        using var fixture = new Fixture();
+        await fixture.Open();
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"e1\",\"role\":\"assistant\",\"text\":\"Before\"}]}");
+        // An agent that records the message of the user later than it shows the tool the message started.
+        fixture.Emit("{\"type\":\"tool_start\",\"epoch\":1,\"toolCallId\":\"c1\",\"name\":\"bash\",\"args\":\"ls\"}",
+            "{\"type\":\"message_start\",\"epoch\":1,\"live\":7,\"role\":\"assistant\",\"text\":\"Run\"}");
+        var seen = fixture.Agent.Read(0).State.Revision;
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"e2\",\"role\":\"user\",\"text\":\"List the files\"}]}");
+        var (state, rows) = fixture.Agent.Read(seen);
+        CollectionAssert.AreEqual(new[] { "Before", "List the files", "ls", "Run" }, rows.Select(static row => row.Text).ToArray());
+        Assert.IsTrue(seen < state.Reset, "the page is given the rows as a whole: it adds rows at the end");
+
+        // A tool that no longer runs and was never recorded holds nothing back.
+        fixture.Emit("{\"type\":\"message_discard\",\"epoch\":1,\"live\":7}", "{\"type\":\"tool_end\",\"epoch\":1,\"toolCallId\":\"c1\",\"text\":\"ls\"}",
+            "{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"e3\",\"role\":\"user\",\"text\":\"Next\"}]}");
+        Assert.AreEqual("Next", fixture.Agent.Read(0).Rows[^1].Text);
+    }
+
+    [TestMethod]
     public async Task AToolResultTakesTheRowOfItsCall()
     {
         using var fixture = new Fixture();

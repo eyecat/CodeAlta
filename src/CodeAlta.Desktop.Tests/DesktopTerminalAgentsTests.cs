@@ -27,9 +27,11 @@ public sealed class DesktopTerminalAgentsTests
             {
                 Starts.Add(start);
                 // The program is this process: one that exists, whose start time the host can read.
-                return new FakeTerminalProgram { Process = Environment.ProcessId };
+                var program = new FakeTerminalProgram { Process = Environment.ProcessId };
+                Programs.Add(program);
+                return program;
             }, TimeProvider.System);
-            Agents = new DesktopTerminalAgents(Terminals, Path.Combine(_folder.FullName, "state"), [new PiTerminalAgentAdapter(), new OmpTerminalAgentAdapter(), new CodexTerminalAgentAdapter()], TimeProvider.System,
+            Agents = new DesktopTerminalAgents(Terminals, Path.Combine(_folder.FullName, "state"), [new PiTerminalAgentAdapter(), new OmpTerminalAgentAdapter(), new CodexTerminalAgentAdapter(), new ClaudeTerminalAgentAdapter()], TimeProvider.System,
                 name => !installed || name == Missing ? null : name == "codex" ? Codex : "/programs/" + name);
         }
 
@@ -42,6 +44,7 @@ public sealed class DesktopTerminalAgentsTests
         public DesktopTerminals Terminals { get; }
         public DesktopTerminalAgents Agents { get; }
         public List<PseudoTerminalStart> Starts { get; } = [];
+        public List<FakeTerminalProgram> Programs { get; } = [];
 
         public (DesktopTerminal Terminal, TerminalAgent Agent, PseudoTerminalStart Start) StartPi(string agent = "pi")
         {
@@ -79,7 +82,7 @@ public sealed class DesktopTerminalAgentsTests
     {
         await using var fixture = new Fixture();
         Assert.IsNull(fixture.Agents.LinkUrl, "An application that started no agent listens to nothing.");
-        CollectionAssert.AreEqual(new[] { "pi", "omp" }, fixture.Agents.Available().Select(static agent => agent.Id).ToArray());
+        CollectionAssert.AreEqual(new[] { "pi", "omp", "claude" }, fixture.Agents.Available().Select(static agent => agent.Id).ToArray());
 
         var (terminal, agent, start) = fixture.StartPi();
 
@@ -107,7 +110,7 @@ public sealed class DesktopTerminalAgentsTests
     public async Task OhMyPiIsStartedWithTheSameLinkAndSaysWhichAgentItIs()
     {
         await using var fixture = new Fixture { Missing = "pi" };
-        CollectionAssert.AreEqual(new[] { "omp" }, fixture.Agents.Available().Select(static agent => agent.Id).ToArray(), "Only what is on this machine is offered.");
+        CollectionAssert.AreEqual(new[] { "omp", "claude" }, fixture.Agents.Available().Select(static agent => agent.Id).ToArray(), "Only what is on this machine is offered.");
 
         var (terminal, agent, start) = fixture.StartPi("omp");
 
@@ -266,6 +269,79 @@ public sealed class DesktopTerminalAgentsTests
             Assert.IsTrue(DateTime.UtcNow < limit, "The state was not reached in time.");
             await Task.Delay(20);
         }
+    }
+
+    [TestMethod]
+    public async Task ClaudeCodeIsStartedWithHooksOfThisLaunchAndIsFollowedByThemAndByItsTranscript()
+    {
+        await using var fixture = new Fixture();
+        var (terminal, agent, start) = fixture.StartPi("claude");
+        Assert.AreEqual("Claude Code", terminal.Describe().Title);
+        Assert.AreEqual("--settings", start.Arguments[0]);
+        var settings = start.Arguments[1];
+        if (!OperatingSystem.IsWindows()) Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(settings), "the file holds the credential of the launch");
+        Assert.IsFalse(start.Environment.Keys.Any(static name => name.StartsWith("CODEALTA_AGENT", StringComparison.Ordinal)), "nothing of the link is in the environment, which the tools of Claude Code are given");
+        using var written = JsonDocument.Parse(File.ReadAllText(settings));
+        var hooks = written.RootElement.GetProperty("hooks");
+        var posted = hooks.GetProperty("UserPromptSubmit")[0].GetProperty("hooks")[0];
+        Assert.AreEqual("http", posted.GetProperty("type").GetString());
+        var url = posted.GetProperty("url").GetString()!;
+        StringAssert.StartsWith(url, "http://127.0.0.1:");
+        var credential = posted.GetProperty("headers").GetProperty("Authorization").GetString()!["Bearer ".Length..];
+        // Claude Code gives the start of a session to commands only.
+        Assert.AreEqual("command", hooks.GetProperty("SessionStart")[0].GetProperty("hooks")[0].GetProperty("type").GetString());
+        StringAssert.Contains(hooks.GetProperty("SessionStart")[0].GetProperty("hooks")[0].GetProperty("command").GetString(), url);
+
+        using var http = new HttpClient();
+        async Task<HttpStatusCode> Hook(string name, string fields = "", string? token = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent("{\"hook_event_name\":\"" + name + "\",\"session_id\":\"s1\",\"transcript_path\":" + JsonSerializer.Serialize(Path.Combine(fixture.Folder, "s1.jsonl")) + (fields.Length > 0 ? "," + fields : "") + "}", Encoding.UTF8, "application/json"),
+            };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token ?? credential);
+            using var response = await http.SendAsync(request).WithinAsync(TestTime.Seconds(30));
+            return response.StatusCode;
+        }
+
+        Assert.AreEqual(HttpStatusCode.Forbidden, await Hook("SessionStart", token: new string('0', 64)), "another program of this machine opens nothing");
+        Assert.IsNull(agent.State().SessionId);
+        Assert.AreEqual(HttpStatusCode.OK, await Hook("SessionStart", "\"source\":\"startup\""));
+        await WaitFor(() => agent.State() is { SessionId: "s1", Consistent: true });
+        var generation = agent.State().Generation;
+
+        // The record is what Claude Code appends to its transcript.
+        File.AppendAllText(Path.Combine(fixture.Folder, "s1.jsonl"), "{\"type\":\"user\",\"uuid\":\"u-1\",\"message\":{\"role\":\"user\",\"content\":\"Typed in Console\"}}\n");
+        await WaitFor(() => agent.Read(0).Rows.Any(static row => row is { Role: "user", Text: "Typed in Console", EntryId: "u-1" }));
+
+        // A message of Chat is typed in the terminal as a paste, then Enter; Claude Code then says it took it.
+        Assert.AreEqual("refused", (await agent.SendAsync(generation, "Hello").WithinAsync(TestTime.Seconds(30))).Status, "the program has not asked for pastes yet: it takes no input");
+        fixture.Programs[^1].Show("\u001b[?2004h");
+        await WaitFor(() => agent.TellsPastes());
+        // A screen that does not show what was pasted takes no text: Enter would answer whatever it asks.
+        var unseen = await agent.SendAsync(generation, "Hello").WithinAsync(TestTime.Seconds(30));
+        Assert.AreEqual(("refused", "not_at_prompt"), (unseen.Status, unseen.Reason));
+        Assert.AreEqual("\u001b[200~Hello\u001b[201~", fixture.Programs[^1].Typed, "Enter was not pressed");
+        var sending = agent.SendAsync(generation, "Hello");
+        await WaitFor(() => fixture.Programs[^1].Typed == "\u001b[200~Hello\u001b[201~\u001b[200~Hello\u001b[201~");
+        fixture.Programs[^1].Show("> HelloHello");
+        await WaitFor(() => fixture.Programs[^1].Typed.EndsWith("\u001b[201~\r", StringComparison.Ordinal));
+        Assert.IsFalse(sending.IsCompleted);
+        Assert.AreEqual(HttpStatusCode.OK, await Hook("UserPromptSubmit", "\"prompt\":\"Hello\""));
+        Assert.AreEqual("delivered", (await sending.WithinAsync(TestTime.Seconds(30))).Status);
+        Assert.AreEqual("working", agent.State().State);
+
+        // A question is held while Console shows it; what the tool then did says it was answered.
+        var asked = Hook("PermissionRequest", "\"tool_name\":\"Bash\"");
+        await WaitFor(() => agent.State().State == "asking");
+        Assert.IsFalse(asked.IsCompleted);
+        Assert.AreEqual(HttpStatusCode.OK, await Hook("PostToolUse", "\"tool_name\":\"Bash\""));
+        Assert.AreEqual(HttpStatusCode.OK, await asked.WithinAsync(TestTime.Seconds(30)));
+        await WaitFor(() => agent.State().State == "working");
+
+        // The file of the hooks goes with the launch.
+        fixture.Programs[^1].End(0);
+        await WaitFor(() => !File.Exists(settings));
     }
 
     [TestMethod]

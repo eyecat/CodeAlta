@@ -72,17 +72,21 @@ internal abstract class TerminalAgentAdapter
     /// once and deletes it: the environment of a process can be read for as long as it lives, a deleted file cannot.
     /// </summary>
     /// <returns>The path of the file, or null when it could not be written.</returns>
-    protected static string? Credential(string? folder, string launch, string token)
+    protected static string? Credential(string? folder, string launch, string token) => Private(folder, "link-" + launch + ".token", token);
+
+    /// <summary>Writes a new file only this user reads, for what one launch alone may know.</summary>
+    /// <returns>The path of the file, or null when it could not be written.</returns>
+    protected static string? Private(string? folder, string name, string content)
     {
         if (folder is null) return null;
         try
         {
             Directory.CreateDirectory(folder);
-            var path = Path.Combine(folder, "link-" + launch + ".token");
+            var path = Path.Combine(folder, name);
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             using var stream = new FileStream(path, options);
-            stream.Write(System.Text.Encoding.ASCII.GetBytes(token));
+            stream.Write(System.Text.Encoding.UTF8.GetBytes(content));
             return path;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -272,6 +276,108 @@ internal sealed class CodexTerminalAgentAdapter : TerminalAgentAdapter
             // The commands of the interface and the skills are listed by the interface only.
             new(AgentCapabilities.Commands, AgentCapabilities.Unavailable, "not_listed"),
             new(AgentCapabilities.Skills, AgentCapabilities.Unavailable, "not_listed"),
+            new(AgentCapabilities.Approvals, AgentCapabilities.Supported),
+            new(AgentCapabilities.Model, state.Model is null ? AgentCapabilities.Unknown : AgentCapabilities.Supported),
+        ];
+    }
+}
+
+/// <summary>
+/// Claude Code (<c>claude</c>, <c>@anthropic-ai/claude-code</c>). Nothing reports from inside its interface: it is
+/// started with hooks for this launch (<c>--settings</c>) that post to a link of the host, which also reads its
+/// transcript. A message of Chat is pasted in its terminal, and counts as delivered when Claude Code says it took it.
+/// </summary>
+internal sealed class ClaudeTerminalAgentAdapter : TerminalAgentAdapter
+{
+    /// <summary>The hooks Claude Code posts by itself. The start and the end of a session are only given to commands.</summary>
+    internal static readonly IReadOnlyList<string> PostedHooks =
+        ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "PermissionDenied", "Stop", "StopFailure", "MessageDisplay", "Notification", "Interrupt"];
+
+    /// <inheritdoc />
+    public override string Id => "claude";
+
+    /// <inheritdoc />
+    public override string Name => "Claude Code";
+
+    /// <inheritdoc />
+    public override IReadOnlyList<string> Executables => ["claude"];
+
+    /// <inheritdoc />
+    public override bool Links => true;
+
+    private static string? SettingsPath(AgentLaunch launch) => launch.Resources is null ? null : Path.Combine(launch.Resources, "claude-" + launch.Launch + ".json");
+
+    /// <inheritdoc />
+    public override ITerminalAgentRelay? Relay(AgentLaunch launch)
+    {
+        ArgumentNullException.ThrowIfNull(launch);
+        return launch.Token is null || launch.Resources is null ? null : ClaudeLink.Start(launch.Folder, launch.Token, SettingsPath(launch));
+    }
+
+    /// <inheritdoc />
+    public override TerminalProgram Launch(AgentLaunch launch)
+    {
+        ArgumentNullException.ThrowIfNull(launch);
+        var arguments = new List<string>();
+        // Without the file of the hooks, Claude Code starts as it would in any terminal: Console only.
+        if (launch.Token is not null && launch.LinkUrl is { } url && url.StartsWith("http://127.0.0.1:", StringComparison.Ordinal)
+            && Private(launch.Resources, Path.GetFileName(SettingsPath(launch)!), Settings(url + "/hook", launch.Token)) is { } settings)
+        {
+            arguments.AddRange(["--settings", settings]);
+        }
+        return new TerminalProgram(launch.Executable, arguments, new Dictionary<string, string?>(StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// The settings of one launch: hooks only, added to those of the user. The credential is in this file, which
+    /// only the user reads and which is deleted with the launch, and not in the environment, which every tool Claude
+    /// Code runs is given.
+    /// </summary>
+    internal static string Settings(string url, string token)
+    {
+        var hooks = new System.Text.Json.Nodes.JsonObject();
+        foreach (var name in PostedHooks)
+        {
+            var hook = new System.Text.Json.Nodes.JsonObject { ["type"] = "http", ["url"] = url, ["headers"] = new System.Text.Json.Nodes.JsonObject { ["Authorization"] = "Bearer " + token } };
+            if (name == "PermissionRequest") hook["timeout"] = ClaudeLink.QuestionPatience + 60;
+            hooks[name] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject { ["hooks"] = new System.Text.Json.Nodes.JsonArray(hook) });
+        }
+        // The token is 64 letters of hexadecimal and the address is the loopback: nothing in the command needs quoting beyond this.
+        var command = $"curl -s -m 5 -X POST -H \"Authorization: Bearer {token}\" -H \"Content-Type: application/json\" --data-binary @- {url}";
+        foreach (var name in (ReadOnlySpan<string>)["SessionStart", "SessionEnd"])
+        {
+            hooks[name] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject
+                { ["hooks"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject { ["type"] = "command", ["command"] = command, ["timeout"] = 10 }) });
+        }
+        return new System.Text.Json.Nodes.JsonObject { ["hooks"] = hooks }.ToJsonString();
+    }
+
+    /// <inheritdoc />
+    public override IReadOnlyList<AgentCapability> Capabilities(AgentState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (state.State == "ended") return ConsoleOnly("ended");
+        if (!state.Linked)
+        {
+            var why = state.State == "starting" ? "starting" : "not_linked";
+            return [.. AgentCapabilities.All.Select(id => new AgentCapability(id, AgentCapabilities.TemporarilyUnavailable, why))];
+        }
+        var changing = state.State == "changing";
+        var asking = state.State == "asking";
+        AgentCapability Now(string id, string? blocked = null)
+            => changing ? new(id, AgentCapabilities.TemporarilyUnavailable, "changing") : blocked is not null ? new(id, AgentCapabilities.TemporarilyUnavailable, blocked) : new(id, AgentCapabilities.Supported);
+        return
+        [
+            Now(AgentCapabilities.History, state.Consistent || changing ? null : "loading"),
+            Now(AgentCapabilities.LiveText),
+            Now(AgentCapabilities.ToolEvents),
+            new(AgentCapabilities.Lifecycle, AgentCapabilities.Supported),
+            new(AgentCapabilities.Identity, AgentCapabilities.Supported),
+            Now(AgentCapabilities.Submit, asking ? "asking" : state.Consistent || changing ? null : "loading"),
+            Now(AgentCapabilities.BusyInput, asking ? "asking" : null),
+            // The commands and skills of the files of the folder and of the user: a part of what Claude Code offers.
+            Now(AgentCapabilities.Commands),
+            Now(AgentCapabilities.Skills),
             new(AgentCapabilities.Approvals, AgentCapabilities.Supported),
             new(AgentCapabilities.Model, state.Model is null ? AgentCapabilities.Unknown : AgentCapabilities.Supported),
         ];
