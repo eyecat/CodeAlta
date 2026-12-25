@@ -40,6 +40,23 @@ test("what came of an answer outlives its question, and every answer of a choice
       assert.deepEqual(await page.value("fixture.answers"), ["q1:allow"]);
     });
 
+    await t.test("two answers that are both waited for", async () => {
+      for (const id of ["q5", "q6"]) {
+        await ask({ ...permission(id, `$ ${id}`), title: id });
+        await page.until(`${card}?.textContent.includes("$ ${id}")`);
+        await page.evaluate(`${button("Deny")}.click()`);
+      }
+      // The host says of the first that it does not know, and of the second that it was given.
+      await page.evaluate(`fixture.finish("uncertain", "not_reported")`);
+      await page.until(`${alert}?.textContent.includes("has not said yet whose answer it took")`);
+      await page.evaluate(`fixture.finish("answered", null)`);
+      assert.equal(await page.evaluate(`${alert}.textContent.startsWith("q5")`), true, "it names the question it is about");
+      assert.equal(await page.evaluate(`[...${alert}.querySelectorAll("button")].every(item => item.scrollWidth <= item.clientWidth + 1 && item.getBoundingClientRect().right <= ${alert}.getBoundingClientRect().right + 1)`), true, "its buttons are whole beside a long text");
+      await shot("agent-answer-not-reported");
+      await page.evaluate(`[...${alert}.querySelectorAll("button")].at(-1).click()`);
+      await page.until(`${alert} === null`);
+    });
+
     await t.test("eight long answers in a narrow pane", async () => {
       const options = Array.from({ length: 8 }, (_, index) => ({ id: `o${index}`, label: `${index} ${"long".repeat(20)}`, description: `What ${index} means: ${"word ".repeat(12)}end` }));
       await ask({ id: "q3", kind: "choice", title: "Color", text: "Which color?", options });

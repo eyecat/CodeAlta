@@ -106,6 +106,7 @@
 .agent-chat-composer:has(> .agent-chat-question) { overflow-y: auto; }
 .agent-chat-status { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); font-size: 12px; }
 .agent-chat-status > span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.agent-chat-status > button { flex: none; }
 .agent-chat-status[data-kind="warning"] { color: var(--text); }
 .agent-chat-question { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
 .agent-chat-question pre { margin: 0; max-height: 120px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--bp-typography-family-mono); color: var(--text); }

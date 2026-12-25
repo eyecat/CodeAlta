@@ -5,7 +5,7 @@ import { AppIcon } from "../AppIcon";
 import { TimelineMessage } from "../TimelineMessage";
 import { buildTimelineItems, type HistoryEntry } from "../timeline";
 import { useShellLanguage } from "../shellLanguage";
-import { capabilityOf, draftIsCurrent, slashQuery, type AgentChats, type AgentCommandItem, type AgentRowView } from "./agentChats";
+import { capabilityOf, draftIsCurrent, slashQuery, type AgentAnswer, type AgentChats, type AgentCommandItem, type AgentRowView } from "./agentChats";
 
 // A row of an agent as an entry of the timeline: the conversation is drawn by what draws every session.
 function entryOf(row: AgentRowView): HistoryEntry {
@@ -101,18 +101,19 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
   // when the host says the agent no longer asks it, which can be before the host says what came of the answer.
   const answered = useSyncExternalStore(chats.subscribe, () => chats.answered(id));
   const question = state?.state === "asking" ? state.question ?? null : null;
-  const outcome = question && answered?.question === question.id ? answered.status : null;
-  const answering = outcome !== null && outcome !== "refused";
-  const doubt = !answered || answered.status === "sending" || answered.status === "answered" ? null
-    : answered.status !== "refused" ? t("It is not known whether the answer arrived. See Console.")
-    : answered.reason === "answered_in_console" ? t("The question was answered in Console, not with the answer given here.")
+  const outcome = answered.find(answer => answer.question === question?.id)?.status;
+  const answering = outcome !== undefined && outcome !== "refused";
+  const doubtOf = (given: AgentAnswer) => given.reason === "not_reported" ? t("Console no longer asks, but {agent} has not said yet whose answer it took. See Console.", { agent: name })
+    : given.status !== "refused" ? t("It is not known whether the answer arrived. See Console.")
+    : given.reason === "answered_in_console" ? t("The question was answered in Console, not with the answer given here.")
     : t("The answer was not given.");
+  const doubts = answered.filter(given => !given.read && given.status !== "sending" && given.status !== "answered");
   function answer(value: string) {
     if (state && question && !answering) void chats.answer(id, state, value);
   }
 
   // A command that runs in the interface of the terminal is shown where it runs.
-  function send() { void chats.send(id).then(status => { if (status === "console" && chats.draft(id).notice?.reason == null) onConsole(); }); }
+  function send() { void chats.send(id).then(status => { if (status === "console" && chats.draft(id).notice?.reason !== "not_whole") onConsole(); }); }
 
   const agent = { agent: name };
   const status = !state || state.state === "starting" ? t("{agent} is starting. Until it reports, it is in Console.", agent)
@@ -128,6 +129,7 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
     : notice.reason === "pasted_not_submitted" ? t("The message was typed in Console and may still be there, not sent.")
     : notice.status === "uncertain" ? t("It is not known whether the message arrived.")
     : notice.reason === "changing" ? t("Not sent: {reason}", { reason: t("The conversation is changing.") })
+    : notice.reason === "control_characters" ? t("Not sent: the message holds control characters, which a terminal reads as keys. Remove them first.")
     : notice.reason === "console_command" ? t("Commands of {agent} run in Console. Type it there.", agent)
     : notice.reason === "not_at_prompt" ? t("Not sent: {agent} shows something else in Console. Answer it there first.", agent)
     : notice.reason === "editor_in_use" ? t("Not sent: something is already typed in Console. Send it or clear it there first.")
@@ -160,11 +162,11 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
         </div>
       </div>}
       {/* Said beside the card, not in it: the card leaves with its question, and another one can take its place. */}
-      {answered && doubt && <div className="agent-chat-status" data-kind="warning" role="alert">
-        <span>{!question || question.id !== answered.question ? <strong className="agent-chat-about">{answered.about}</strong> : null}{doubt}</span>
+      {doubts.map(given => <div key={given.question} className="agent-chat-status" data-kind="warning" role="alert">
+        <span>{given.question !== question?.id ? <strong className="agent-chat-about">{given.about}</strong> : null}{doubtOf(given)}</span>
         <Button size="small" variant="minimal" onClick={onConsole}>{t("Console")}</Button>
-        <Button size="small" variant="minimal" onClick={() => chats.forgetAnswer(id)}>{t("Dismiss")}</Button>
-      </div>}
+        <Button size="small" variant="minimal" onClick={() => chats.readAnswer(id, given.question)}>{t("Dismiss")}</Button>
+      </div>)}
       {state?.state === "working" && <div className="agent-chat-status" role="status"><ActivitySpinner size={12} /><span>{t("Working")}</span></div>}
       {draft.text && !current && !draft.sending && <div className="agent-chat-status" data-kind="warning" role="alert">
         <span>{notice?.status === "uncertain" ? t("Send it again only if Console shows it did not arrive.") : t("This draft was written for another conversation.")}</span>

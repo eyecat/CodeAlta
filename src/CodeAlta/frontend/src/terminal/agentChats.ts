@@ -9,13 +9,17 @@ export type DraftTarget = Readonly<{ launch: string; generation: number }> | nul
 export type AgentDraft = Readonly<{ text: string; target: DraftTarget; sending: boolean; notice: AgentNotice | null }>;
 /** What came of the last message: its status and the reason the host gave. */
 export type AgentNotice = Readonly<{ status: string; reason: string | null }>;
-/** What came of the last answer the user gave to a question of an agent: it is known for longer than the question is shown. */
-export type AgentAnswer = Readonly<{ launch: string; question: string; about: string; status: string; reason: string | null }>;
+/**
+ * What came of an answer the user gave to a question of an agent: it is known for longer than the question is shown, and
+ * after the user has read it, so that a question is not answered twice.
+ */
+export type AgentAnswer = Readonly<{ launch: string; question: string; about: string; status: string; reason: string | null; read: boolean }>;
 export type AgentConversation = Readonly<{ state: TerminalAgentStateItem | null; rows: readonly AgentRowView[] }>;
 export type AgentKind = Readonly<{ agent: string; name: string }>;
 export type AgentCommandItem = Readonly<{ insert: string; label: string; description: string }>;
 
 const emptyConversation: AgentConversation = { state: null, rows: [] };
+const noAnswers: readonly AgentAnswer[] = [];
 const emptyDraft: AgentDraft = { text: "", target: null, sending: false, notice: null };
 /** How long the page waits before it listens again to a conversation the host stopped telling. */
 export const agentReconnectMilliseconds = 1500;
@@ -58,7 +62,7 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
   const kinds = new Map<string, AgentKind | null>();
   const conversations = new Map<string, AgentConversation>();
   const drafts = new Map<string, AgentDraft>();
-  const answers = new Map<string, AgentAnswer>();
+  const answers = new Map<string, readonly AgentAnswer[]>();
   const views = new Map<string, "console" | "chat">();
   const watches = new Map<string, { users: number; abort: AbortController; timer: unknown }>();
   const listeners = new Set<() => void>();
@@ -73,6 +77,9 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
           if (entry.abort.signal.aborted) return;
           const had = conversations.get(id) ?? emptyConversation;
           conversations.set(id, { state: event.state, rows: applyAgentEvent(had.rows, event) });
+          // Another start of the program knows nothing of what the one before was answered.
+          const given = answers.get(id);
+          if (given?.some(answer => answer.launch !== event.state.launch)) answers.set(id, given.filter(answer => answer.launch === event.state.launch));
           notify();
         }
       } catch { /* The watch ended: it starts again below. */ }
@@ -183,8 +190,9 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
         // The answer was lost: the message may have arrived.
         notice = { status: "uncertain", reason: "no_answer" };
       }
-      // "console": the agent put the text in the editor of its terminal, where the command runs. It left the draft.
-      const taken = notice.status === "delivered" || notice.status === "queued" || notice.status === "console";
+      // "console": the agent put the text in the editor of its terminal, where the command runs. It left the draft, unless
+      // only the menu of commands was seen there.
+      const taken = notice.status === "delivered" || notice.status === "queued" || notice.status === "console" && notice.reason !== "menu";
       // A message that may have arrived is for no conversation any more: it goes again only if the user says so.
       drafts.set(id, taken ? { ...emptyDraft, notice } : { text, target: notice.status === "uncertain" ? null : target, sending: false, notice });
       notify();
@@ -196,24 +204,28 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
      */
     async answer(id: string, shown: TerminalAgentStateItem, answer: string) {
       const host = epoch;
-      const question = shown.question, had = answers.get(id);
+      const question = shown.question, had = answers.get(id) ?? noAnswers;
+      const same = (answer: AgentAnswer) => answer.launch === shown.launch && answer.question === question?.id;
       // One answer for a question: another one only when the host said that the first was not given.
-      if (!question || !host || had?.launch === shown.launch && had.question === question.id && had.status !== "refused") return;
-      const given: AgentAnswer = { launch: shown.launch, question: question.id, about: question.title || question.text, status: "sending", reason: null };
-      answers.set(id, given);
+      if (!question || !host || had.some(answer => same(answer) && answer.status !== "refused")) return;
+      let given: AgentAnswer = { launch: shown.launch, question: question.id, about: question.title || question.text, status: "sending", reason: null, read: false };
+      // What is not known of the answers before stays to be told.
+      answers.set(id, [...had.filter(answer => !same(answer)), given]);
       notify();
       // Without a reply the answer may have been given: it is not said to be refused.
       const reply = await api.answer({ expectedEpoch: host, terminal: id, launch: shown.launch, generation: shown.generation, question: question.id, answer }).catch(() => null);
-      if (answers.get(id) !== given) return;
-      answers.set(id, { ...given, status: reply?.status ?? "uncertain", reason: reply?.reason ?? null });
+      const before = given;
+      given = { ...given, status: reply?.status ?? "uncertain", reason: reply?.reason ?? null };
+      answers.set(id, (answers.get(id) ?? noAnswers).map(answer => answer === before ? given : answer));
       notify();
     },
-    /** What came of the last answer, until another one is given, the agent is started again or the user has read it. */
-    answered(id: string) {
-      const given = answers.get(id), state = conversations.get(id)?.state;
-      return given && (!state || state.launch === given.launch) ? given : null;
+    /** What came of the answers given to this start of the agent, the oldest first. */
+    answered: (id: string) => answers.get(id) ?? noAnswers,
+    /** The user has read what came of an answer. */
+    readAnswer(id: string, question: string) {
+      answers.set(id, (answers.get(id) ?? noAnswers).map(answer => answer.question === question ? { ...answer, read: true } : answer));
+      notify();
     },
-    forgetAnswer(id: string) { answers.delete(id); notify(); },
     /** The commands the running agent lists for what follows a slash; null when it gives no list. */
     async commands(id: string, query: string): Promise<readonly AgentCommandItem[] | null> {
       const state = conversations.get(id)?.state, host = epoch;
