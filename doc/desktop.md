@@ -424,6 +424,19 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   question: an answer chosen in Chat is what the hook is answered with, an answer given in Console ends it, and a
   hook that is lost leaves the question to Console. The list after a slash is read from the command and skill files
   of the folder and of the user (`ClaudeCommands`); no second Claude Code is started to list more.
+  Antigravity CLI runs a server in the process of its interface. It is not documented, so the host uses it only with
+  the versions it was run with (`AntigravityLink.ServerVersions`) and reads every other version from what the program
+  documents. The launch gives the program a credential for that server in its environment, a log of its own
+  (`--log-file`) and settings that are not saved (`--settings`) with a `title` command that writes the state the
+  program tells it, version included, in a file of the launch; all three files are deleted with the launch. With the
+  server, the log says where it listens and which conversation the interface shows, the stream of that conversation
+  gives its steps (`AntigravityConversation`: a step that is done is the record, one that is generated is a message
+  being written, one that waits is a question), the commands and skills are asked of it, and a question is answered
+  with a body built only from what the step said, since the server reads a body it does not expect as a refusal.
+  Without it (another version, a server that does not start or stops answering), the state file says which
+  conversation is shown and whether the agent works or waits, and the transcript the program writes is the record:
+  no text while it is written, no command list, and questions are answered in Console. A message of Chat is pasted
+  in the terminal either way, as for Claude Code, so that it runs with the model and the mode the interface shows.
 
 ## The MCP server and the UI tools
 
