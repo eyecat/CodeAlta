@@ -9,6 +9,8 @@ export type DraftTarget = Readonly<{ launch: string; generation: number }> | nul
 export type AgentDraft = Readonly<{ text: string; target: DraftTarget; sending: boolean; notice: AgentNotice | null }>;
 /** What came of the last message: its status and the reason the host gave. */
 export type AgentNotice = Readonly<{ status: string; reason: string | null }>;
+/** What came of the last answer the user gave to a question of an agent: it is known for longer than the question is shown. */
+export type AgentAnswer = Readonly<{ launch: string; question: string; about: string; status: string; reason: string | null }>;
 export type AgentConversation = Readonly<{ state: TerminalAgentStateItem | null; rows: readonly AgentRowView[] }>;
 export type AgentKind = Readonly<{ agent: string; name: string }>;
 export type AgentCommandItem = Readonly<{ insert: string; label: string; description: string }>;
@@ -56,6 +58,7 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
   const kinds = new Map<string, AgentKind | null>();
   const conversations = new Map<string, AgentConversation>();
   const drafts = new Map<string, AgentDraft>();
+  const answers = new Map<string, AgentAnswer>();
   const views = new Map<string, "console" | "chat">();
   const watches = new Map<string, { users: number; abort: AbortController; timer: unknown }>();
   const listeners = new Set<() => void>();
@@ -147,7 +150,9 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
       const state = conversations.get(id)?.state ?? null;
       // An empty draft is for nothing: the next character starts one for the conversation of that moment.
       const target = text === "" ? null : had.text === "" ? state?.consistent ? { launch: state.launch, generation: state.generation } : null : had.target;
-      drafts.set(id, { text, target, sending: false, notice: text === had.text ? had.notice : null });
+      // One that may have arrived stays so while it is changed.
+      const kept = text === had.text || (text !== "" && had.notice?.status === "uncertain");
+      drafts.set(id, { text, target, sending: false, notice: kept ? had.notice : null });
       notify();
     },
     /** The user chose to send here a draft written for another conversation, or for none. */
@@ -191,11 +196,24 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
      */
     async answer(id: string, shown: TerminalAgentStateItem, answer: string) {
       const host = epoch;
-      if (!shown.question || !host) return "refused";
+      const question = shown.question, had = answers.get(id);
+      // One answer for a question: another one only when the host said that the first was not given.
+      if (!question || !host || had?.launch === shown.launch && had.question === question.id && had.status !== "refused") return;
+      const given: AgentAnswer = { launch: shown.launch, question: question.id, about: question.title || question.text, status: "sending", reason: null };
+      answers.set(id, given);
+      notify();
       // Without a reply the answer may have been given: it is not said to be refused.
-      const reply = await api.answer({ expectedEpoch: host, terminal: id, launch: shown.launch, generation: shown.generation, question: shown.question.id, answer }).catch(() => null);
-      return reply?.status ?? "uncertain";
+      const reply = await api.answer({ expectedEpoch: host, terminal: id, launch: shown.launch, generation: shown.generation, question: question.id, answer }).catch(() => null);
+      if (answers.get(id) !== given) return;
+      answers.set(id, { ...given, status: reply?.status ?? "uncertain", reason: reply?.reason ?? null });
+      notify();
     },
+    /** What came of the last answer, until another one is given, the agent is started again or the user has read it. */
+    answered(id: string) {
+      const given = answers.get(id), state = conversations.get(id)?.state;
+      return given && (!state || state.launch === given.launch) ? given : null;
+    },
+    forgetAnswer(id: string) { answers.delete(id); notify(); },
     /** The commands the running agent lists for what follows a slash; null when it gives no list. */
     async commands(id: string, query: string): Promise<readonly AgentCommandItem[] | null> {
       const state = conversations.get(id)?.state, host = epoch;

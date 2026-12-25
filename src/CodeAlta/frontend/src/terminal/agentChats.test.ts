@@ -159,6 +159,8 @@ test("a message is sent once, whatever comes of it", async () => {
   assert.equal(chats.draft("t1").text, "second");
   assert.equal(sent.length, 3);
   assert.equal(await chats.send("t1"), null, "Enter alone does not send it a second time");
+  chats.edit("t1", "second, changed");
+  assert.deepEqual([chats.draft("t1").target, chats.draft("t1").notice?.status], [null, "uncertain"], "it is not said to be for another conversation");
   assert.equal(sent.length, 3);
   chats.retarget("t1");
 
@@ -176,13 +178,46 @@ test("an answer is for the question that was shown, whatever the agent asks by t
   const asks = (id: string, text: string) => state(2, { state: "asking", question: { id, kind: "permission", title: "Bash", text, options: [] } });
   const shown = asks("q7", "ls");
   await tell("t1", { reset: true, state: shown, rows: [] });
-  assert.equal(await chats.answer("t1", state(2, { state: "asking" }), "allow"), "refused", "the agent asks in its Console only: there is nothing to answer here");
+  await chats.answer("t1", state(2, { state: "asking" }), "allow");
+  assert.equal(chats.answered("t1"), null, "the agent asks in its Console only: there is nothing to answer here");
   // Another question, and another conversation, replaced the one the user read.
   await tell("t1", { reset: true, state: { ...asks("q8", "rm -r ."), generation: 3 }, rows: [] });
-  assert.equal(await chats.answer("t1", shown, "allow"), "answered");
-  assert.deepEqual(answered, ["launch-1:2:q7:allow"]);
-  replies(async () => { throw new Error("connection lost"); });
-  assert.equal(await chats.answer("t1", shown, "deny"), "uncertain", "an answer without a reply may have been given");
+  await chats.answer("t1", shown, "allow");
+  assert.equal(chats.answered("t1")?.status, "answered");
+  await chats.answer("t1", shown, "deny");
+  assert.deepEqual(answered, ["launch-1:2:q7:allow"], "a question is answered once");
+  release();
+});
+
+test("what came of an answer is known after its question is gone, and is not of the next one", async () => {
+  const { chats, answered, tell, replies } = host();
+  const release = chats.observe("t1");
+  await settle();
+  const asks = (id: string) => state(2, { state: "asking", question: { id, kind: "permission", title: "Bash", text: "$ ls", options: [] } });
+  await tell("t1", { reset: true, state: asks("q1"), rows: [] });
+  let finish = (_reply: { status: string; reason: string | null } | null) => {};
+  replies(() => new Promise((resolve, reject) => { finish = reply => reply ? resolve(reply) : reject(new Error("connection lost")); }));
+  const first = chats.answer("t1", asks("q1"), "allow");
+  assert.equal(chats.answered("t1")?.status, "sending");
+  // The question leaves, and another one takes its place, before the host says what came of the answer.
+  await tell("t1", { reset: false, state: asks("q2"), rows: [] });
+  finish(null);
+  await first;
+  assert.deepEqual([chats.answered("t1")?.question, chats.answered("t1")?.status, chats.answered("t1")?.about], ["q1", "uncertain", "Bash"], "an answer without a reply may have been given");
+  // The other question is another one to answer, and what came late of the first is not of it.
+  const second = chats.answer("t1", asks("q2"), "deny");
+  finish({ status: "refused", reason: "answered_in_console" });
+  await second;
+  assert.deepEqual([chats.answered("t1")?.question, chats.answered("t1")?.reason], ["q2", "answered_in_console"]);
+  assert.deepEqual(answered, ["launch-1:2:q1:allow", "launch-1:2:q2:deny"]);
+  chats.forgetAnswer("t1");
+  assert.equal(chats.answered("t1"), null);
+  // Another start of the program knows nothing of it.
+  const third = chats.answer("t1", asks("q3"), "allow");
+  finish({ status: "uncertain", reason: null });
+  await third;
+  await tell("t1", { reset: true, state: state(1, { launch: "launch-2" }), rows: [] });
+  assert.equal(chats.answered("t1"), null);
   release();
 });
 

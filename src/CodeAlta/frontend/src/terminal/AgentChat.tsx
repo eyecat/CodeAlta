@@ -98,20 +98,21 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
   }
 
   // A question is answered once: its buttons come back only when the host says the answer was not given. It leaves
-  // when the host says the agent no longer asks it.
-  const [answered, setAnswered] = useState<{ question: string; status: string } | null>(null);
+  // when the host says the agent no longer asks it, which can be before the host says what came of the answer.
+  const answered = useSyncExternalStore(chats.subscribe, () => chats.answered(id));
   const question = state?.state === "asking" ? state.question ?? null : null;
   const outcome = question && answered?.question === question.id ? answered.status : null;
   const answering = outcome !== null && outcome !== "refused";
+  const doubt = !answered || answered.status === "sending" || answered.status === "answered" ? null
+    : answered.status !== "refused" ? t("It is not known whether the answer arrived. See Console.")
+    : answered.reason === "answered_in_console" ? t("The question was answered in Console, not with the answer given here.")
+    : t("The answer was not given.");
   function answer(value: string) {
-    if (!state || !question || answering) return;
-    const named = question.id;
-    setAnswered({ question: named, status: "sending" });
-    void chats.answer(id, state, value).then(status => setAnswered(had => had?.question === named ? { question: named, status } : had));
+    if (state && question && !answering) void chats.answer(id, state, value);
   }
 
   // A command that runs in the interface of the terminal is shown where it runs.
-  function send() { void chats.send(id).then(status => { if (status === "console") onConsole(); }); }
+  function send() { void chats.send(id).then(status => { if (status === "console" && chats.draft(id).notice?.reason == null) onConsole(); }); }
 
   const agent = { agent: name };
   const status = !state || state.state === "starting" ? t("{agent} is starting. Until it reports, it is in Console.", agent)
@@ -122,9 +123,11 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
   const notice = draft.notice;
   const noticeText = !notice ? null : notice.status === "queued" ? state?.state === "working" ? t("Sent. The agent takes it after what it does now.") : null
     : notice.status === "delivered" ? null
+    : notice.status === "console" && notice.reason === "not_whole" ? t("Not sent: {agent} does not show the whole message in Console. It is in the editor there: check it and press Enter.", agent)
     : notice.status === "console" ? t("That command runs in Console. It is in the editor of {agent}, not sent.", agent)
     : notice.reason === "pasted_not_submitted" ? t("The message was typed in Console and may still be there, not sent.")
     : notice.status === "uncertain" ? t("It is not known whether the message arrived.")
+    : notice.reason === "changing" ? t("Not sent: {reason}", { reason: t("The conversation is changing.") })
     : notice.reason === "console_command" ? t("Commands of {agent} run in Console. Type it there.", agent)
     : notice.reason === "not_at_prompt" ? t("Not sent: {agent} shows something else in Console. Answer it there first.", agent)
     : notice.reason === "editor_in_use" ? t("Not sent: something is already typed in Console. Send it or clear it there first.")
@@ -145,15 +148,22 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
       {question && <div key={question.id} className="agent-chat-question" role="group" aria-label={question.title || t("Question")}>
         {question.title && <strong>{question.title}</strong>}
         {question.text && <pre tabIndex={0}>{question.text}</pre>}
-        <div className="agent-chat-answers">
+        <div className="agent-chat-answers" data-kind={question.kind}>
           {question.kind === "choice"
-            ? question.options.map(option => <Button key={option.id} size="small" disabled={answering} onClick={() => answer(option.id)}>{option.label}</Button>)
+            ? question.options.map(option => <Button key={option.id} size="small" disabled={answering} onClick={() => answer(option.id)}>
+              <span className="agent-chat-option"><span>{option.label}</span>{option.description && <small>{option.description}</small>}</span>
+            </Button>)
             : <>
               <Button size="small" intent="primary" disabled={answering} onClick={() => answer("allow")}>{t("Allow")}</Button>
               <Button size="small" disabled={answering} onClick={() => answer("deny")}>{t("Deny")}</Button>
             </>}
         </div>
-        {(outcome === "uncertain" || outcome === "refused") && <span role="status">{outcome === "refused" ? t("The answer was not given.") : t("It is not known whether the answer arrived. See Console.")}</span>}
+      </div>}
+      {/* Said beside the card, not in it: the card leaves with its question, and another one can take its place. */}
+      {answered && doubt && <div className="agent-chat-status" data-kind="warning" role="alert">
+        <span>{!question || question.id !== answered.question ? <strong className="agent-chat-about">{answered.about}</strong> : null}{doubt}</span>
+        <Button size="small" variant="minimal" onClick={onConsole}>{t("Console")}</Button>
+        <Button size="small" variant="minimal" onClick={() => chats.forgetAnswer(id)}>{t("Dismiss")}</Button>
       </div>}
       {state?.state === "working" && <div className="agent-chat-status" role="status"><ActivitySpinner size={12} /><span>{t("Working")}</span></div>}
       {draft.text && !current && !draft.sending && <div className="agent-chat-status" data-kind="warning" role="alert">
