@@ -161,6 +161,23 @@ public sealed class TerminalAgentTests
     }
 
     [TestMethod]
+    public async Task AnEntryThatWasNotShownWhileWrittenGoesBeforeTheAnswerThatFollowsIt()
+    {
+        using var fixture = new Fixture();
+        var agent = fixture.Agent;
+        await fixture.Open(entries: "{\"id\":\"e1\",\"role\":\"user\",\"text\":\"before\"}");
+        fixture.Emit("{\"type\":\"message_start\",\"epoch\":1,\"live\":7,\"role\":\"assistant\",\"text\":\"\"}",
+            "{\"type\":\"message_update\",\"epoch\":1,\"live\":7,\"role\":\"assistant\",\"text\":\"Zebra\"}");
+        var writing = agent.Read(0);
+
+        // What the user ran in Console is known only once the turn is recorded, with the answer that was shown.
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"leafId\":\"e3\",\"entries\":[{\"id\":\"e2\",\"role\":\"user\",\"text\":\"/skill:zebra\"},{\"id\":\"e3\",\"live\":7,\"role\":\"assistant\",\"text\":\"Zebra.\"}]}");
+        var done = agent.Read(writing.State.Revision);
+        CollectionAssert.AreEqual(new[] { "before", "/skill:zebra", "Zebra." }, done.Rows.Select(static row => row.Text).ToArray(), "An order that changed is told as a whole.");
+        Assert.IsTrue(done.State.Reset > writing.State.Revision);
+    }
+
+    [TestMethod]
     public async Task AToolResultTakesTheRowOfItsCall()
     {
         using var fixture = new Fixture();

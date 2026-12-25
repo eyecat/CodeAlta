@@ -50,7 +50,7 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
     /// <param name="terminals">The terminals of the application.</param>
     /// <param name="resources">The folder the files the agents are started with are written in, or null.</param>
     internal DesktopTerminalAgents(DesktopTerminals terminals, string? resources)
-        : this(terminals, resources, [new PiTerminalAgentAdapter()], TimeProvider.System, FindOnPath)
+        : this(terminals, resources, [new PiTerminalAgentAdapter(), new OmpTerminalAgentAdapter()], TimeProvider.System, FindOnPath)
     {
     }
 

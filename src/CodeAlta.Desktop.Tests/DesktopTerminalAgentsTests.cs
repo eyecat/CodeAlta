@@ -29,16 +29,18 @@ public sealed class DesktopTerminalAgentsTests
                 // The program is this process: one that exists, whose start time the host can read.
                 return new FakeTerminalProgram { Process = Environment.ProcessId };
             }, TimeProvider.System);
-            Agents = new DesktopTerminalAgents(Terminals, Path.Combine(_folder.FullName, "state"), [new PiTerminalAgentAdapter()], TimeProvider.System, name => installed ? "/programs/" + name : null);
+            Agents = new DesktopTerminalAgents(Terminals, Path.Combine(_folder.FullName, "state"), [new PiTerminalAgentAdapter(), new OmpTerminalAgentAdapter()], TimeProvider.System, name => installed && name != Missing ? "/programs/" + name : null);
         }
 
+        /// <summary>A program that is not on this machine.</summary>
+        public string? Missing { get; set; }
         public DesktopTerminals Terminals { get; }
         public DesktopTerminalAgents Agents { get; }
         public List<PseudoTerminalStart> Starts { get; } = [];
 
-        public (DesktopTerminal Terminal, TerminalAgent Agent, PseudoTerminalStart Start) StartPi()
+        public (DesktopTerminal Terminal, TerminalAgent Agent, PseudoTerminalStart Start) StartPi(string agent = "pi")
         {
-            var (status, terminal) = Agents.Start("pi", new TerminalRequest("project", null, _folder.FullName, null, null, false));
+            var (status, terminal) = Agents.Start(agent, new TerminalRequest("project", null, _folder.FullName, null, null, false));
             Assert.AreEqual("ok", status);
             return (terminal!, Agents.Find(terminal!.Id)!, Starts[^1]);
         }
@@ -72,7 +74,7 @@ public sealed class DesktopTerminalAgentsTests
     {
         await using var fixture = new Fixture();
         Assert.IsNull(fixture.Agents.LinkUrl, "An application that started no agent listens to nothing.");
-        CollectionAssert.AreEqual(new[] { "pi" }, fixture.Agents.Available().Select(static agent => agent.Id).ToArray());
+        CollectionAssert.AreEqual(new[] { "pi", "omp" }, fixture.Agents.Available().Select(static agent => agent.Id).ToArray());
 
         var (terminal, agent, start) = fixture.StartPi();
 
@@ -94,6 +96,22 @@ public sealed class DesktopTerminalAgentsTests
         var (_, other, otherStart) = fixture.StartPi();
         Assert.AreNotEqual(agent.Launch, other.Launch);
         Assert.AreNotEqual(Token(start), Token(otherStart));
+    }
+
+    [TestMethod]
+    public async Task OhMyPiIsStartedWithTheSameLinkAndSaysWhichAgentItIs()
+    {
+        await using var fixture = new Fixture { Missing = "pi" };
+        CollectionAssert.AreEqual(new[] { "omp" }, fixture.Agents.Available().Select(static agent => agent.Id).ToArray(), "Only what is on this machine is offered.");
+
+        var (terminal, agent, start) = fixture.StartPi("omp");
+
+        Assert.AreEqual("/programs/omp", start.FileName);
+        Assert.AreEqual("-e", start.Arguments[0]);
+        Assert.AreEqual("omp", start.Environment[TerminalAgentAdapter.KindVariable], "The extension is told whose events to listen to.");
+        Assert.AreEqual("Oh My Pi", terminal.Describe().Title);
+        Assert.AreEqual("omp", fixture.Agents.KindOf(terminal.Id));
+        Assert.AreEqual(HttpStatusCode.OK, (await fixture.Post("/agent/hello", agent.Launch, Token(start), Hello(agent.Launch))).Status);
     }
 
     [TestMethod]

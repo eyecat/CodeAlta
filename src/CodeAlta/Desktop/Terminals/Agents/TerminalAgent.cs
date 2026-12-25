@@ -439,7 +439,28 @@ internal sealed class TerminalAgent
                 _leafId = Text(item, "leafId") ?? _leafId;
                 if (item.TryGetProperty("entries", out var entries) && entries.ValueKind == JsonValueKind.Array)
                 {
-                    foreach (var entry in entries.EnumerateArray()) RecordLocked(entry, next, append: true);
+                    // The entries come in the order of the conversation. One that was not shown while it was written (a
+                    // turn started in Console that the agent records as its own kind of entry) goes before the row of
+                    // the entry that follows it, not after the rows that are already there.
+                    var fresh = new List<AgentRow>();
+                    var moved = false;
+                    foreach (var entry in entries.EnumerateArray())
+                    {
+                        var row = RecordLocked(entry, next, append: true, out var added);
+                        if (row is null) continue;
+                        if (added) { fresh.Add(row); continue; }
+                        if (fresh.Count == 0) continue;
+                        _rows.RemoveAll(fresh.Contains);
+                        _rows.InsertRange(_rows.IndexOf(row), fresh);
+                        fresh.Clear();
+                        moved = true;
+                    }
+                    if (moved)
+                    {
+                        // The page adds rows at the end: an order that changed is told as a whole.
+                        _reset = next;
+                        foreach (var row in _rows) row.Revision = next;
+                    }
                 }
                 break;
         }
@@ -447,10 +468,11 @@ internal sealed class TerminalAgent
 
     // A recorded entry takes the place of the row that showed it while it was written. The two are paired by what
     // the agent says they are (the number of the message, the identifier of the tool call), never by their text.
-    private void RecordLocked(JsonElement entry, long revision, bool append)
+    private AgentRow? RecordLocked(JsonElement entry, long revision, bool append, out bool added)
     {
+        added = false;
         var id = Text(entry, "id");
-        if (string.IsNullOrEmpty(id) || _rows.Any(row => row.EntryId == id)) return;
+        if (string.IsNullOrEmpty(id) || _rows.Any(row => row.EntryId == id)) return null;
         var role = Text(entry, "role");
         AgentRow? row = null;
         if (entry.TryGetProperty("live", out var liveValue) && liveValue.ValueKind == JsonValueKind.Number && liveValue.TryGetInt64(out var live)) row = _rows.FirstOrDefault(candidate => candidate.Live == live);
@@ -458,12 +480,14 @@ internal sealed class TerminalAgent
         {
             var call = Text(entry, "toolCallId");
             row = _rows.FirstOrDefault(candidate => candidate.ToolCallId == call && candidate.EntryId is null);
+            added = row is null;
             row ??= Insert(new AgentRow { Key = "e:" + id, Role = "tool", ToolCallId = call, ToolName = Text(entry, "toolName") }, append);
             row.IsError = Flag(entry, "isError");
             row.Running = false;
         }
         else
         {
+            added = row is null;
             row ??= Insert(new AgentRow { Key = "e:" + id, Role = role == "user" ? "user" : "assistant" }, append);
             row.Tools = ToolsOf(entry);
         }
@@ -473,6 +497,7 @@ internal sealed class TerminalAgent
         SetText(row, Text(entry, "text") ?? string.Empty, revision);
         row.Truncated = Flag(entry, "truncated") || row.Text.Length >= MaximumRowText;
         Touch(row, revision, row.SameUntil);
+        return row;
     }
 
     private AgentRow Insert(AgentRow row, bool append)
@@ -544,7 +569,7 @@ internal sealed class TerminalAgent
                 _rows.RemoveAll(static row => !row.Provisional);
                 _olderAt = 0;
                 // No more than was asked for, whatever the answer holds.
-                foreach (var entry in loaded.EnumerateArray().Take(MaximumLoadedRows)) RecordLocked(entry, next, append: false);
+                foreach (var entry in loaded.EnumerateArray().Take(MaximumLoadedRows)) RecordLocked(entry, next, append: false, out _);
                 _more = Flag(done.Result, "more");
                 _reset = next;
                 foreach (var row in _rows) row.Revision = next;

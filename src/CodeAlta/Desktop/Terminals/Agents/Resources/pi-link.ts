@@ -1,5 +1,7 @@
-// The link between an interactive Pi and the CodeAlta terminal it runs in. CodeAlta loads this file for one launch
-// (`pi -e <file>`); it is never installed. It observes the running session and delivers what the user wrote in the
+// The link between an interactive Pi, or Oh My Pi (`omp`, which keeps Pi's extension interface and changes some of
+// its events), and the CodeAlta terminal it runs in. CodeAlta loads this file for one launch (`pi -e <file>`,
+// `omp -e <file>`); it is never installed. What differs between the two is in `dialects` below, each line of it
+// checked on the real program. It observes the running session and delivers what the user wrote in the
 // Chat view of the terminal. It adds nothing to the context of the model: no prompt, no tool, no skill.
 //
 // Pi runs the same with or without CodeAlta: every request to the host has a short time limit, events wait in a
@@ -25,7 +27,24 @@ const REMEMBERED = 64;           // requests of the host whose result is kept, t
 
 type Json = Record<string, any>;
 
+// What Oh My Pi does differently from Pi, as far as this file is concerned.
+interface Dialect {
+  /** The name the host knows the agent by. */
+  agent: string;
+  /** The event after which the agent does nothing more by itself. */
+  settled: string;
+  /** Whether a message sent through the session runs the skill, the template or the extension command it names. */
+  expands: boolean;
+}
+const dialects: Record<string, Dialect> = {
+  pi: { agent: "pi", settled: "agent_settled", expands: true },
+  // Checked on omp 19.8.14: `sendUserMessage` gives the model "/skill:name" as it is written, and the run ends
+  // with `agent_end` (a message that steers starts its turn before it, without one in between).
+  omp: { agent: "omp", settled: "agent_end", expands: false },
+};
+
 interface Link {
+  dialect: Dialect;
   url: string; launch: string; token: string; secret: string | null;
   seq: number; queue: Json[]; flushing: boolean; timer: any; backoff: number; sending: number;
   epoch: number; open: boolean; polling: boolean; stopped: boolean;
@@ -44,6 +63,8 @@ function connect(): Link | null {
   const existing = (globalThis as any)[key] as Link | undefined;
   if (existing) return existing;
   const url = process.env.CODEALTA_AGENT_LINK, launch = process.env.CODEALTA_AGENT_LAUNCH, file = process.env.CODEALTA_AGENT_TOKEN_FILE;
+  const dialect = dialects[process.env.CODEALTA_AGENT_KIND ?? "pi"];
+  delete process.env.CODEALTA_AGENT_KIND;
   // What Pi starts (tools, shells, other agents) finds nothing of this launch in its environment. The credential
   // is not in the environment at all, where it could be read for as long as the process lives: it is in a file only
   // this user reads, taken once and deleted before Pi runs anything.
@@ -55,8 +76,8 @@ function connect(): Link | null {
     try { token = readFileSync(file, "utf8").trim(); } catch { /* no credential: Console only */ }
     try { unlinkSync(file); } catch { /* already gone */ }
   }
-  if (!url || !launch || !token || !/^http:\/\/(127\.0\.0\.1|\[::1\]):\d+$/.test(url)) return null;
-  const link: Link = { url, launch, token, secret: null, seq: 0, queue: [], flushing: false, timer: null, backoff: 0, sending: 0,
+  if (!dialect || !url || !launch || !token || !/^http:\/\/(127\.0\.0\.1|\[::1\]):\d+$/.test(url)) return null;
+  const link: Link = { dialect, url, launch, token, secret: null, seq: 0, queue: [], flushing: false, timer: null, backoff: 0, sending: 0,
     epoch: 0, open: false, polling: false, stopped: false, live: 0, results: new Map(), current: null };
   (globalThis as any)[key] = link;
   return link;
@@ -85,7 +106,7 @@ async function hello(link: Link): Promise<boolean> {
   if (link.secret) return true;
   if (link.stopped) return false;
   const saved = link.secret;
-  const reply = await post(link, "/agent/hello", { protocol: PROTOCOL, launch: link.launch, agent: "pi", pid: process.pid });
+  const reply = await post(link, "/agent/hello", { protocol: PROTOCOL, launch: link.launch, agent: link.dialect.agent, pid: process.pid });
   if (reply && typeof reply.secret === "string") { link.secret = reply.secret; return true; }
   link.secret = saved;
   return false;
@@ -166,6 +187,15 @@ function shape(message: any): Json {
   return shaped;
 }
 
+// The message a session entry shows in the conversation, or null. Besides the messages themselves, that is what the
+// user ran when the agent records it as its own kind of entry, as Oh My Pi does for a skill: the text the user typed
+// when the entry keeps it, not the instructions the model received.
+function told(entry: any): any {
+  if (entry?.type === "message") return ["user", "assistant", "toolResult"].includes(entry.message?.role) ? entry.message : null;
+  if (entry?.type !== "custom_message" || entry.display !== true || entry.attribution !== "user") return null;
+  return { role: "user", content: typeof entry.details?.prompt === "string" ? entry.details.prompt : entry.content };
+}
+
 function identity(session: Session): Json | null {
   try {
     const manager = session.ctx.sessionManager;
@@ -181,9 +211,9 @@ function branch(session: Session, before: string | null, count: number): Json {
     const index = entries.findIndex(entry => entry.id === before);
     if (index >= 0) end = index;
   }
-  const shown = entries.slice(0, end).filter(entry => entry.type === "message" && ["user", "assistant", "toolResult"].includes(entry.message?.role));
+  const shown = entries.slice(0, end).filter(entry => told(entry) !== null);
   const page = shown.slice(Math.max(0, shown.length - count));
-  return { entries: page.map(entry => ({ id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp, ...shape(entry.message) })), more: shown.length > page.length };
+  return { entries: page.map(entry => ({ id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp, ...shape(told(entry)) })), more: shown.length > page.length };
 }
 
 function open(link: Link, session: Session, reason: string) {
@@ -272,7 +302,8 @@ async function execute(link: Link, command: Json): Promise<Json> {
     // A command of the terminal interface (a screen, a selector) does not run through the session. Which ones those
     // are is asked of this process: listed by its interface, and not among the commands the session runs itself.
     const name = text.startsWith("/") ? text.slice(1).split(/\s/, 1)[0] : "";
-    if (name && session.provider && !session.pi.getCommands().some((known: any) => known.name === name)) {
+    // An agent whose session expands nothing runs every command it lists in its interface only.
+    if (name && session.provider && !(link.dialect.expands && session.pi.getCommands().some((known: any) => known.name === name))) {
       const line = "/" + name;
       const found = await session.provider.getSuggestions([line], 0, line.length, { signal: AbortSignal.timeout(2000), force: false });
       if ((found?.items ?? []).some((item: any) => item.value === name)) {
@@ -285,8 +316,11 @@ async function execute(link: Link, command: Json): Promise<Json> {
       }
     }
     const idle = session.ctx.isIdle();
-    // Pi's own rule for a message that arrives during a run: it waits for the answer being written and its tool calls.
-    session.pi.sendUserMessage(text, idle ? { expandPromptTemplates: true } : { deliverAs: "steer", expandPromptTemplates: true });
+    // The agent's own rule for a message that arrives during a run: it waits for the answer being written and its tool calls.
+    const options: Json = idle ? {} : { deliverAs: "steer" };
+    if (link.dialect.expands) options.expandPromptTemplates = true;
+    // Oh My Pi answers with a promise that ends with the turn: what it says then is in the events, not here.
+    void Promise.resolve(session.pi.sendUserMessage(text, options)).catch(() => {});
     return { status: idle ? "delivered" : "queued" };
   }
   return { status: "refused", reason: "unknown_command" };
@@ -297,6 +331,11 @@ export default function codeAltaLink(pi: any) {
   if (!link) return;
   const session: Session = { pi, ctx: null, provider: null, message: null, users: [], lastLeaf: null, prompts: 0, busy: false };
 
+  // Both agents bind this function again for other sessions of the process: Pi for the one that replaces this one,
+  // Oh My Pi for each sub-agent it starts. Only the session the terminal shows is reported.
+  const on = (name: string, handler: (event: any, ctx: any) => unknown) =>
+    pi.on(name, async (event: any, ctx: any) => { if (name === "session_start" || link.current === session) return handler(event, ctx); });
+
   const sendUpdate = () => {
     const state = session.message;
     if (!state || !state.pending) return;
@@ -306,8 +345,9 @@ export default function codeAltaLink(pi: any) {
     emit(link, "message_update", { live: state.live, ...shaped });
   };
 
-  pi.on("session_start", async (event: any, ctx: any) => {
-    if (ctx.mode !== "tui") return; // only the interactive interface has a Console to switch with
+  on("session_start", async (event: any, ctx: any) => {
+    // Only the interactive interface has a Console to switch with, and only its own agent is the conversation of the terminal.
+    if (ctx.mode !== "tui" || ctx.agent?.kind === "sub") return;
     session.ctx = ctx;
     link.current = session;
     // Pi gives this factory the provider of its own "/" menu and calls it again each time it builds the menu
@@ -316,12 +356,17 @@ export default function codeAltaLink(pi: any) {
     open(link, session, String(event.reason ?? "startup"));
   });
 
-  pi.on("session_before_switch", async (event: any) => { await closing(link, String(event.reason ?? "switch")); });
-  pi.on("session_before_fork", async () => { await closing(link, "fork"); });
-  pi.on("session_before_tree", async () => { await closing(link, "tree"); });
-  pi.on("session_tree", async () => { if (session.ctx) open(link, session, "tree"); });
-  pi.on("session_compact", async () => { if (session.ctx) { await closing(link, "compact"); open(link, session, "compact"); } });
-  pi.on("session_shutdown", async (event: any) => {
+  on("session_before_switch", async (event: any) => { await closing(link, String(event.reason ?? "switch")); });
+  on("session_before_fork", async () => { await closing(link, "fork"); });
+  // Oh My Pi goes on with the same binding after a change, where Pi binds a new one: it says when the change is done.
+  on("session_switch", async (event: any) => { open(link, session, String(event.reason ?? "switch")); });
+  on("session_before_branch", async (event: any) => { await closing(link, String(event.reason ?? "branch")); });
+  on("session_branch", async (event: any) => { open(link, session, String(event.reason ?? "branch")); });
+  on("session_clear", async () => { await closing(link, "clear"); open(link, session, "clear"); });
+  on("session_before_tree", async () => { await closing(link, "tree"); });
+  on("session_tree", async () => { if (session.ctx) open(link, session, "tree"); });
+  on("session_compact", async () => { if (session.ctx) { await closing(link, "compact"); open(link, session, "compact"); } });
+  on("session_shutdown", async (event: any) => {
     await closing(link, String(event.reason ?? "shutdown"));
     if (session.message) clearTimeout(session.message.timer);
     if (link.current === session) link.current = null;
@@ -332,13 +377,16 @@ export default function codeAltaLink(pi: any) {
   // thing the session does shows it is still there, and it is opened again as a new generation.
   const alive = () => { if (!link.open && session.ctx && link.current === session) open(link, session, "resumed"); };
 
-  pi.on("agent_start", async () => { alive(); session.busy = true; emit(link, "state", { busy: true, asking: session.prompts > 0 }); });
-  pi.on("agent_settled", async (event: any) => { session.busy = false; emit(link, "state", { busy: false, asking: session.prompts > 0, aborted: !!event.aborted }); });
-  pi.on("ui_prompt_start", async (event: any) => { session.prompts++; emit(link, "state", { busy: session.busy, asking: true, prompt: String(event.kind ?? "") }); });
-  pi.on("ui_prompt_end", async () => { session.prompts = Math.max(0, session.prompts - 1); emit(link, "state", { busy: session.busy, asking: session.prompts > 0 }); });
-  pi.on("model_select", async (event: any) => { emit(link, "model", { model: event?.model ? { provider: event.model.provider, id: event.model.id } : null }); });
+  on("agent_start", async () => { alive(); session.busy = true; emit(link, "state", { busy: true, asking: session.prompts > 0 }); });
+  on(link.dialect.settled, async (event: any) => { session.busy = false; emit(link, "state", { busy: false, asking: session.prompts > 0, aborted: !!event.aborted }); });
+  on("ui_prompt_start", async (event: any) => { session.prompts++; emit(link, "state", { busy: session.busy, asking: true, prompt: String(event.kind ?? "") }); });
+  on("ui_prompt_end", async () => { session.prompts = Math.max(0, session.prompts - 1); emit(link, "state", { busy: session.busy, asking: session.prompts > 0 }); });
+  // Oh My Pi asks for approvals and plan reviews in its terminal, and says so.
+  for (const asks of ["tool_approval_requested", "plan_review_requested"]) on(asks, async () => { session.prompts++; emit(link, "state", { busy: session.busy, asking: true, prompt: asks }); });
+  for (const answered of ["tool_approval_resolved", "plan_review_resolved"]) on(answered, async () => { session.prompts = Math.max(0, session.prompts - 1); emit(link, "state", { busy: session.busy, asking: session.prompts > 0 }); });
+  on("model_select", async (event: any) => { emit(link, "model", { model: event?.model ? { provider: event.model.provider, id: event.model.id } : null }); });
 
-  pi.on("message_start", async (event: any) => {
+  on("message_start", async (event: any) => {
     alive();
     const role = event.message?.role;
     if (role !== "user" && role !== "assistant") return;
@@ -348,7 +396,7 @@ export default function codeAltaLink(pi: any) {
     session.message = { live, pending: null, sent: 0, timer: null };
     emit(link, "message_start", { live, ...shape(event.message) });
   });
-  pi.on("message_update", async (event: any) => {
+  on("message_update", async (event: any) => {
     const state = session.message;
     if (!state || event.message?.role !== "assistant") return;
     // The whole message so far, at most every UPDATE_PACE: a state that is lost is repaired by the next one.
@@ -357,7 +405,7 @@ export default function codeAltaLink(pi: any) {
     if (wait <= 0) sendUpdate();
     else if (!state.timer) { state.timer = setTimeout(() => { state.timer = null; sendUpdate(); }, wait); state.timer.unref?.(); }
   });
-  pi.on("message_end", async (event: any) => {
+  on("message_end", async (event: any) => {
     const state = session.message;
     if (!state || event.message?.role !== "assistant") return;
     clearTimeout(state.timer);
@@ -365,27 +413,29 @@ export default function codeAltaLink(pi: any) {
     emit(link, "message_end", { live: state.live, ...shape(event.message) });
   });
 
-  pi.on("tool_execution_start", async (event: any) => { emit(link, "tool_start", { toolCallId: String(event.toolCallId), name: String(event.toolName), args: clip(event.args, MAX_TOOL_TEXT) }); });
-  pi.on("tool_execution_end", async (event: any) => {
+  on("tool_execution_start", async (event: any) => { emit(link, "tool_start", { toolCallId: String(event.toolCallId), name: String(event.toolName), args: clip(event.args, MAX_TOOL_TEXT) }); });
+  on("tool_execution_end", async (event: any) => {
     const content = Array.isArray(event.result?.content) ? event.result.content.filter((block: any) => block?.type === "text").map((block: any) => block.text).join("") : "";
     emit(link, "tool_end", { toolCallId: String(event.toolCallId), name: String(event.toolName), isError: !!event.isError, text: clip(content, MAX_TOOL_TEXT), durationMs: event.durationMs ?? null });
   });
 
   // The turn is recorded: the entries the session wrote since the last one the host knows, and which of the messages
   // shown while they were written each entry is. The pairing is by identity and by order, never by text.
-  pi.on("turn_end", async (event: any) => {
+  on("turn_end", async (event: any) => {
     if (!session.ctx || !link.open) return;
     const state = session.message;
     session.message = null;
     let entries: any[];
     try { entries = session.ctx.sessionManager.getBranch(); } catch { return; }
     const from = session.lastLeaf ? entries.findIndex(entry => entry.id === session.lastLeaf) + 1 : 0;
-    const added = entries.slice(from).filter(entry => entry.type === "message" && ["user", "assistant", "toolResult"].includes(entry.message?.role));
+    const added = entries.slice(from).filter(entry => told(entry) !== null);
     const users = session.users.splice(0);
+    // Pi names the entry of the message of the turn. Oh My Pi does not: a turn records one assistant message, the last one added.
+    const written = event.messageEntryId ?? added.findLast(entry => entry.message?.role === "assistant")?.id;
     const recorded = added.map(entry => {
-      const shaped: Json = { id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp, ...shape(entry.message) };
-      if (entry.id === event.messageEntryId && state) shaped.live = state.live;
-      else if (entry.message.role === "user" && users.length > 0) shaped.live = users.shift();
+      const shaped: Json = { id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp, ...shape(told(entry)) };
+      if (entry.id === written && state) shaped.live = state.live;
+      else if (entry.message?.role === "user" && users.length > 0) shaped.live = users.shift();
       return shaped;
     });
     const leaf = entries.length > 0 ? entries[entries.length - 1].id : session.lastLeaf;

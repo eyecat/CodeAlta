@@ -17,7 +17,8 @@ internal sealed record AgentLaunch(string Executable, string Folder, string Laun
 internal abstract class TerminalAgentAdapter
 {
     /// <summary>The variables an agent started with a link finds the host with. The program removes them from its environment as it starts.</summary>
-    internal const string LinkVariable = "CODEALTA_AGENT_LINK", LaunchVariable = "CODEALTA_AGENT_LAUNCH", TokenFileVariable = "CODEALTA_AGENT_TOKEN_FILE";
+    internal const string LinkVariable = "CODEALTA_AGENT_LINK", LaunchVariable = "CODEALTA_AGENT_LAUNCH", TokenFileVariable = "CODEALTA_AGENT_TOKEN_FILE",
+        KindVariable = "CODEALTA_AGENT_KIND";
 
     /// <summary>The identifier of the agent.</summary>
     public abstract string Id { get; }
@@ -94,21 +95,12 @@ internal abstract class TerminalAgentAdapter
 }
 
 /// <summary>
-/// Pi (<c>pi</c>, <c>@earendil-works/pi-coding-agent</c>). It is started with an extension loaded for this launch
-/// (<c>-e</c>), which reports the session through the extension API of Pi and delivers messages with
-/// <c>pi.sendUserMessage</c>. The extensions, skills and settings of the user load as they always do.
+/// An agent that takes Pi's extensions: Pi itself and Oh My Pi. It is started with one extension loaded for this
+/// launch (<c>-e</c>), which reports the session through the extension interface of the agent and delivers messages
+/// with its <c>sendUserMessage</c>. The extensions, skills and settings of the user load as they always do.
 /// </summary>
-internal sealed class PiTerminalAgentAdapter : TerminalAgentAdapter
+internal abstract class PiFamilyTerminalAgentAdapter : TerminalAgentAdapter
 {
-    /// <inheritdoc />
-    public override string Id => "pi";
-
-    /// <inheritdoc />
-    public override string Name => "Pi";
-
-    /// <inheritdoc />
-    public override IReadOnlyList<string> Executables => ["pi"];
-
     /// <inheritdoc />
     public override bool Links => true;
 
@@ -118,7 +110,7 @@ internal sealed class PiTerminalAgentAdapter : TerminalAgentAdapter
         ArgumentNullException.ThrowIfNull(launch);
         var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
         var arguments = new List<string>();
-        // Without the extension or without the link, Pi starts as it would in any terminal: Console only.
+        // Without the extension or without the link, the agent starts as it would in any terminal: Console only.
         if (launch.LinkUrl is not null && launch.Token is not null && Resource(launch.Resources, "pi-link.ts", Embedded("pi-link.ts")) is { } extension
             && Credential(launch.Resources, launch.Launch, launch.Token) is { } credential)
         {
@@ -126,6 +118,7 @@ internal sealed class PiTerminalAgentAdapter : TerminalAgentAdapter
             environment[LinkVariable] = launch.LinkUrl;
             environment[LaunchVariable] = launch.Launch;
             environment[TokenFileVariable] = credential;
+            environment[KindVariable] = Id;
         }
         return new TerminalProgram(launch.Executable, arguments, environment);
     }
@@ -137,7 +130,7 @@ internal sealed class PiTerminalAgentAdapter : TerminalAgentAdapter
         if (state.State == "ended") return ConsoleOnly("ended");
         if (!state.Linked)
         {
-            // Pi asks whether the folder is trusted before it starts any extension: until then it waits in its Console.
+            // The agent may ask something before it starts any extension (whether the folder is trusted, its first setup): until then it waits in its Console.
             var why = state.State == "starting" ? "starting" : "not_linked";
             return [.. AgentCapabilities.All.Select(id => new AgentCapability(id, AgentCapabilities.TemporarilyUnavailable, why))];
         }
@@ -152,7 +145,7 @@ internal sealed class PiTerminalAgentAdapter : TerminalAgentAdapter
             Now(AgentCapabilities.ToolEvents),
             new(AgentCapabilities.Lifecycle, AgentCapabilities.Supported),
             new(AgentCapabilities.Identity, AgentCapabilities.Supported),
-            // A screen of Pi that waits for the user takes the keyboard: nothing is sent behind it.
+            // A screen of the agent that waits for the user takes the keyboard: nothing is sent behind it.
             Now(AgentCapabilities.Submit, asking ? "asking" : state.Consistent || changing ? null : "loading"),
             Now(AgentCapabilities.BusyInput, asking ? "asking" : null),
             Now(AgentCapabilities.Commands),
@@ -161,4 +154,33 @@ internal sealed class PiTerminalAgentAdapter : TerminalAgentAdapter
             new(AgentCapabilities.Model, state.Model is null ? AgentCapabilities.Unknown : AgentCapabilities.Supported),
         ];
     }
+}
+
+/// <summary>Pi (<c>pi</c>, <c>@earendil-works/pi-coding-agent</c>).</summary>
+internal sealed class PiTerminalAgentAdapter : PiFamilyTerminalAgentAdapter
+{
+    /// <inheritdoc />
+    public override string Id => "pi";
+
+    /// <inheritdoc />
+    public override string Name => "Pi";
+
+    /// <inheritdoc />
+    public override IReadOnlyList<string> Executables => ["pi"];
+}
+
+/// <summary>
+/// Oh My Pi (<c>omp</c>, <c>@oh-my-pi/pi-coding-agent</c>). Its session runs no command a message names: a command
+/// chosen in Chat is put in its Console, which the extension decides, so the capabilities are those of Pi.
+/// </summary>
+internal sealed class OmpTerminalAgentAdapter : PiFamilyTerminalAgentAdapter
+{
+    /// <inheritdoc />
+    public override string Id => "omp";
+
+    /// <inheritdoc />
+    public override string Name => "Oh My Pi";
+
+    /// <inheritdoc />
+    public override IReadOnlyList<string> Executables => ["omp"];
 }
