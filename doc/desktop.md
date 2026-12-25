@@ -391,14 +391,20 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   reports its conversation to the host and takes messages from it, so the page can show the same process as a Chat
   beside its Console. The terminal owns the process; the view shown is a preference of the page that neither the
   host nor the agent is told. The agent calls the host, never the reverse: a loopback-only HTTP endpoint
-  (`DesktopTerminalAgents`), opened with the first agent. Each launch has a single-use token in the environment of
-  its program, exchanged once for a secret by the process the host started (its number and start time are
+  (`DesktopTerminalAgents`), opened with the first agent. Each launch has a single-use token in a file only the
+  user reads, which its program reads and deletes, exchanged once for a secret by the process the host started (its number and start time are
   checked); every later request carries that secret and names its launch. What an agent says is data: events are
   numbered and applied once, a gap makes the host read the record again from the agent, and each row is bounded.
   A message from the page names the conversation it was written for (launch and generation) and is checked by the
   host and again by the agent where it is delivered; a conversation that changed refuses it. What an agent can do
   is stated per capability by its adapter (`TerminalAgentAdapter`), and the page offers only what is supported: an
   agent with no adapter, or started from a shell prompt, has its Console only.
+  Codex has nothing that reports from inside its interface. The host runs its app-server for the launch
+  (`codex app-server` on its standard streams, a child of the host that ends with the terminal) and gives the
+  interface a loopback address to connect to (`CodexRelay`): one connection, for the token of the launch, and no
+  other is accepted. Every message is passed on unchanged and read on its way (`CodexConversation`), so the host
+  knows the thread the Console shows from the requests of the interface itself, and what Chat sends goes to the
+  app-server on that same connection.
 
 ## The MCP server and the UI tools
 

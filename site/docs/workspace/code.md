@@ -193,15 +193,15 @@ You see what the agent types and can type yourself. A terminal an agent created 
 
 ## A terminal agent as a chat
 
-CodeAlta Desktop can run a terminal coding agent, Pi or Oh My Pi, in a terminal and show the same running agent in two ways:
+CodeAlta Desktop can run a terminal coding agent (Pi, Oh My Pi or Codex) in a terminal and show the same running agent in two ways:
 
 - **Console** is the agent's own terminal interface, as in any terminal.
 - **Chat** shows its conversation as messages, with a box to write the next one.
 
 Start one with the agent button of a terminal's header, then pick the agent. The list has the agents CodeAlta finds on your `PATH`. Switch with **Console** and **Chat** in the header at any time, also while the agent answers: nothing restarts, and the answer goes on in the other view.
 
-- A message sent from Chat while the agent works is taken after what it does now.
-- Type `/` in Chat to choose among the commands, prompt templates and skills the running agent lists. A command that runs only in the agent's own interface, such as its settings, is put in its Console for you to run there. With Oh My Pi, that is every command.
+- A message sent from Chat while the agent works is taken after what it does now. Codex takes it at once, as when you press Enter in its Console: the answer being written starts again with your message.
+- Type `/` in Chat to choose among the commands, prompt templates and skills the running agent lists. A command that runs only in the agent's own interface, such as its settings, is put in its Console for you to run there. With Oh My Pi, that is every command. Codex lists no commands: Chat offers none, and you type them in Console.
 - When the agent asks a question in its Console, Chat says so and waits.
 - A draft written for a conversation the agent has left (a new or resumed session) is kept and not sent until you choose **Send it here**.
 
