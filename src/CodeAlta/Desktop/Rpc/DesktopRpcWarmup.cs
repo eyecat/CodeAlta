@@ -145,6 +145,7 @@ internal static class DesktopRpcWarmup
         builder.AddStorageService(static _ => null!, NeoRpcServiceLifetime.ApplicationSingleton);
         builder.AddSubProjectsService(static _ => null!, NeoRpcServiceLifetime.ApplicationSingleton);
         builder.AddTerminalsService(static _ => null!, NeoRpcServiceLifetime.ApplicationSingleton);
+        builder.AddTerminalAgentsService(static _ => null!, NeoRpcServiceLifetime.ApplicationSingleton);
         builder.AddToolCallsService(static _ => null!, NeoRpcServiceLifetime.ApplicationSingleton);
         builder.AddWindowsService(static _ => null!, NeoRpcServiceLifetime.ApplicationSingleton);
         builder.AddWorkflowsService(static _ => null!, NeoRpcServiceLifetime.ApplicationSingleton);

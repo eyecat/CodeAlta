@@ -1,0 +1,164 @@
+namespace CodeAlta.Desktop.Terminals.Agents;
+
+/// <summary>What an adapter is given to start its agent once.</summary>
+/// <param name="Executable">The program of the agent, as it was found.</param>
+/// <param name="Folder">The folder the agent starts in.</param>
+/// <param name="Launch">The identifier of this start.</param>
+/// <param name="LinkUrl">Where the agent reports to the host, or null when the host listens to no agent.</param>
+/// <param name="Token">The credential of the first request of the agent, or null.</param>
+/// <param name="Resources">The folder the files the agent is started with are written in, or null when they cannot be written.</param>
+internal sealed record AgentLaunch(string Executable, string Folder, string Launch, string? LinkUrl, string? Token, string? Resources);
+
+/// <summary>
+/// What CodeAlta knows of one terminal coding agent: how it is found, how it is started so that it reports to the
+/// host, and what it can give the Chat view. Everything that differs from one agent to another is here; the
+/// page and the rest of the host name no agent.
+/// </summary>
+internal abstract class TerminalAgentAdapter
+{
+    /// <summary>The variables an agent started with a link finds the host with. The program removes them from its environment as it starts.</summary>
+    internal const string LinkVariable = "CODEALTA_AGENT_LINK", LaunchVariable = "CODEALTA_AGENT_LAUNCH", TokenFileVariable = "CODEALTA_AGENT_TOKEN_FILE";
+
+    /// <summary>The identifier of the agent.</summary>
+    public abstract string Id { get; }
+
+    /// <summary>The name of the agent, as its maker writes it.</summary>
+    public abstract string Name { get; }
+
+    /// <summary>The names its program can have on the path, the preferred one first.</summary>
+    public abstract IReadOnlyList<string> Executables { get; }
+
+    /// <summary>Whether the agent is started with something that reports to the host.</summary>
+    public abstract bool Links { get; }
+
+    /// <summary>The program of one start of the agent, with what it is given for this start only: nothing is installed or written in the configuration of the user.</summary>
+    public abstract TerminalProgram Launch(AgentLaunch launch);
+
+    /// <summary>What the agent gives the Chat view in a state of its conversation.</summary>
+    public abstract IReadOnlyList<AgentCapability> Capabilities(AgentState state);
+
+    /// <summary>The capabilities of an agent that only has its Console.</summary>
+    protected static IReadOnlyList<AgentCapability> ConsoleOnly(string reason)
+        => [.. AgentCapabilities.All.Select(id => new AgentCapability(id, AgentCapabilities.Unavailable, reason))];
+
+    /// <summary>Writes a file an agent is started with, when it is not there with the same content.</summary>
+    /// <returns>The path of the file, or null when it could not be written.</returns>
+    protected static string? Resource(string? folder, string name, string content)
+    {
+        if (folder is null) return null;
+        try
+        {
+            Directory.CreateDirectory(folder);
+            var path = Path.Combine(folder, name);
+            if (!File.Exists(path) || !string.Equals(File.ReadAllText(path), content, StringComparison.Ordinal)) CodeAlta.Core.IO.SafeFile.WriteAllText(path, content);
+            return path;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Writes the credential of the first request of a launch in a file only this user reads. The program reads it
+    /// once and deletes it: the environment of a process can be read for as long as it lives, a deleted file cannot.
+    /// </summary>
+    /// <returns>The path of the file, or null when it could not be written.</returns>
+    protected static string? Credential(string? folder, string launch, string token)
+    {
+        if (folder is null) return null;
+        try
+        {
+            Directory.CreateDirectory(folder);
+            var path = Path.Combine(folder, "link-" + launch + ".token");
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using var stream = new FileStream(path, options);
+            stream.Write(System.Text.Encoding.ASCII.GetBytes(token));
+            return path;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Reads a file packaged with the application for an adapter.</summary>
+    protected static string Embedded(string name)
+    {
+        using var stream = typeof(TerminalAgentAdapter).Assembly.GetManifestResourceStream("CodeAlta.Desktop.Terminals.Agents." + name)
+            ?? throw new InvalidOperationException($"The resource '{name}' is not packaged.");
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+}
+
+/// <summary>
+/// Pi (<c>pi</c>, <c>@earendil-works/pi-coding-agent</c>). It is started with an extension loaded for this launch
+/// (<c>-e</c>), which reports the session through the extension API of Pi and delivers messages with
+/// <c>pi.sendUserMessage</c>. The extensions, skills and settings of the user load as they always do.
+/// </summary>
+internal sealed class PiTerminalAgentAdapter : TerminalAgentAdapter
+{
+    /// <inheritdoc />
+    public override string Id => "pi";
+
+    /// <inheritdoc />
+    public override string Name => "Pi";
+
+    /// <inheritdoc />
+    public override IReadOnlyList<string> Executables => ["pi"];
+
+    /// <inheritdoc />
+    public override bool Links => true;
+
+    /// <inheritdoc />
+    public override TerminalProgram Launch(AgentLaunch launch)
+    {
+        ArgumentNullException.ThrowIfNull(launch);
+        var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var arguments = new List<string>();
+        // Without the extension or without the link, Pi starts as it would in any terminal: Console only.
+        if (launch.LinkUrl is not null && launch.Token is not null && Resource(launch.Resources, "pi-link.ts", Embedded("pi-link.ts")) is { } extension
+            && Credential(launch.Resources, launch.Launch, launch.Token) is { } credential)
+        {
+            arguments.AddRange(["-e", extension]);
+            environment[LinkVariable] = launch.LinkUrl;
+            environment[LaunchVariable] = launch.Launch;
+            environment[TokenFileVariable] = credential;
+        }
+        return new TerminalProgram(launch.Executable, arguments, environment);
+    }
+
+    /// <inheritdoc />
+    public override IReadOnlyList<AgentCapability> Capabilities(AgentState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (state.State == "ended") return ConsoleOnly("ended");
+        if (!state.Linked)
+        {
+            // Pi asks whether the folder is trusted before it starts any extension: until then it waits in its Console.
+            var why = state.State == "starting" ? "starting" : "not_linked";
+            return [.. AgentCapabilities.All.Select(id => new AgentCapability(id, AgentCapabilities.TemporarilyUnavailable, why))];
+        }
+        var changing = state.State == "changing";
+        var asking = state.State == "asking";
+        AgentCapability Now(string id, string? blocked = null)
+            => changing ? new(id, AgentCapabilities.TemporarilyUnavailable, "changing") : blocked is not null ? new(id, AgentCapabilities.TemporarilyUnavailable, blocked) : new(id, AgentCapabilities.Supported);
+        return
+        [
+            Now(AgentCapabilities.History, state.Consistent || changing ? null : "loading"),
+            Now(AgentCapabilities.LiveText),
+            Now(AgentCapabilities.ToolEvents),
+            new(AgentCapabilities.Lifecycle, AgentCapabilities.Supported),
+            new(AgentCapabilities.Identity, AgentCapabilities.Supported),
+            // A screen of Pi that waits for the user takes the keyboard: nothing is sent behind it.
+            Now(AgentCapabilities.Submit, asking ? "asking" : state.Consistent || changing ? null : "loading"),
+            Now(AgentCapabilities.BusyInput, asking ? "asking" : null),
+            Now(AgentCapabilities.Commands),
+            Now(AgentCapabilities.Skills),
+            new(AgentCapabilities.Approvals, AgentCapabilities.Supported),
+            new(AgentCapabilities.Model, state.Model is null ? AgentCapabilities.Unknown : AgentCapabilities.Supported),
+        ];
+    }
+}

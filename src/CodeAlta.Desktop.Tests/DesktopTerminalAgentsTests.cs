@@ -1,0 +1,193 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using CodeAlta.Core.Terminals;
+using CodeAlta.Desktop.Terminals;
+using CodeAlta.Desktop.Terminals.Agents;
+
+namespace CodeAlta.Desktop.Tests;
+
+/// <summary>
+/// The agents an application starts in terminals and the endpoint they report to, asked over HTTP as the program
+/// of an agent asks it.
+/// </summary>
+[TestClass]
+public sealed class DesktopTerminalAgentsTests
+{
+    private sealed class Fixture : IAsyncDisposable
+    {
+        private readonly DirectoryInfo _folder = Directory.CreateTempSubdirectory("codealta-terminal-agents-");
+        private readonly HttpClient _http = new();
+
+        public Fixture(bool installed = true)
+        {
+            var profiles = new TerminalProfiles(static name => name == "SHELL" ? "/shell/sh" : null, static path => path == "/shell/sh", static () => [], static _ => [], windows: false, mac: false);
+            Terminals = new DesktopTerminals("1.2.3", profiles, start =>
+            {
+                Starts.Add(start);
+                // The program is this process: one that exists, whose start time the host can read.
+                return new FakeTerminalProgram { Process = Environment.ProcessId };
+            }, TimeProvider.System);
+            Agents = new DesktopTerminalAgents(Terminals, Path.Combine(_folder.FullName, "state"), [new PiTerminalAgentAdapter()], TimeProvider.System, name => installed ? "/programs/" + name : null);
+        }
+
+        public DesktopTerminals Terminals { get; }
+        public DesktopTerminalAgents Agents { get; }
+        public List<PseudoTerminalStart> Starts { get; } = [];
+
+        public (DesktopTerminal Terminal, TerminalAgent Agent, PseudoTerminalStart Start) StartPi()
+        {
+            var (status, terminal) = Agents.Start("pi", new TerminalRequest("project", null, _folder.FullName, null, null, false));
+            Assert.AreEqual("ok", status);
+            return (terminal!, Agents.Find(terminal!.Id)!, Starts[^1]);
+        }
+
+        public async Task<(HttpStatusCode Status, JsonElement Body)> Post(string path, string launch, string? credential, string body, string? url = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, (url ?? Agents.LinkUrl) + path) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+            request.Headers.Add("x-codealta-launch", launch);
+            if (credential is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+            using var response = await _http.SendAsync(request).WithinAsync(TestTime.Seconds(30));
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            return (response.StatusCode, document.RootElement.Clone());
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await Agents.DisposeAsync();
+            await Terminals.CloseAsync();
+            _http.Dispose();
+            _folder.Delete(recursive: true);
+        }
+    }
+
+    // The token of a launch, read as its program reads it.
+    private static string Token(PseudoTerminalStart start) => File.ReadAllText(start.Environment[TerminalAgentAdapter.TokenFileVariable]);
+
+    private static string Hello(string launch) => "{\"launch\":\"" + launch + "\",\"pid\":" + Environment.ProcessId + "}";
+
+    [TestMethod]
+    public async Task PiIsStartedAsTheProgramOfTheTerminalWithItsLink()
+    {
+        await using var fixture = new Fixture();
+        Assert.IsNull(fixture.Agents.LinkUrl, "An application that started no agent listens to nothing.");
+        CollectionAssert.AreEqual(new[] { "pi" }, fixture.Agents.Available().Select(static agent => agent.Id).ToArray());
+
+        var (terminal, agent, start) = fixture.StartPi();
+
+        Assert.AreEqual("/programs/pi", start.FileName, "The agent is the program of the terminal, not a command typed in a shell.");
+        Assert.AreEqual("-e", start.Arguments[0]);
+        StringAssert.Contains(await File.ReadAllTextAsync(start.Arguments[1]), "CODEALTA_AGENT_TOKEN_FILE");
+        Assert.IsFalse(start.Environment.Values.Contains(Token(start)), "The token is not in the environment, where it could be read for as long as the program lives.");
+        if (!OperatingSystem.IsWindows()) Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(start.Environment[TerminalAgentAdapter.TokenFileVariable]));
+        Assert.AreEqual(fixture.Agents.LinkUrl, start.Environment[TerminalAgentAdapter.LinkVariable]);
+        StringAssert.StartsWith(fixture.Agents.LinkUrl, "http://127.0.0.1:", "Only this machine reaches the endpoint.");
+        Assert.AreEqual(agent.Launch, start.Environment[TerminalAgentAdapter.LaunchVariable]);
+        Assert.AreEqual("Pi", terminal.Describe().Title);
+        Assert.AreEqual("pi", fixture.Agents.KindOf(terminal.Id));
+        Assert.AreEqual("starting", agent.State().State);
+        Assert.AreEqual(Environment.ProcessId, agent.State().ProcessId);
+        Assert.AreNotEqual(0L, agent.State().ProcessStarted);
+
+        // A second agent is another launch with another token on the same endpoint.
+        var (_, other, otherStart) = fixture.StartPi();
+        Assert.AreNotEqual(agent.Launch, other.Launch);
+        Assert.AreNotEqual(Token(start), Token(otherStart));
+    }
+
+    [TestMethod]
+    public async Task AnAgentThatIsNotInstalledOrNotKnownStartsNoTerminal()
+    {
+        await using var fixture = new Fixture(installed: false);
+        Assert.AreEqual(0, fixture.Agents.Available().Count);
+        Assert.AreEqual(("not_installed", null), fixture.Agents.Start("pi", new TerminalRequest("project", null, Path.GetTempPath(), null, null, false)));
+        Assert.AreEqual(("unknown_agent", null), fixture.Agents.Start("nothing", new TerminalRequest("project", null, Path.GetTempPath(), null, null, false)));
+        Assert.AreEqual(0, fixture.Starts.Count);
+        Assert.IsNull(fixture.Agents.LinkUrl);
+    }
+
+    [TestMethod]
+    public async Task TheEndpointAnswersOnlyTheLaunchThatHoldsItsSecret()
+    {
+        await using var fixture = new Fixture();
+        var (_, agent, start) = fixture.StartPi();
+        var (_, other, otherStart) = fixture.StartPi();
+        var launch = agent.Launch;
+        var token = Token(start);
+
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/hello", "0000", token, Hello("0000"))).Status, "A launch nobody started.");
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/hello", launch, "forged", Hello(launch))).Status, "A forged token.");
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/hello", launch, Token(otherStart), Hello(launch))).Status, "The token of another launch.");
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/hello", launch, token, Hello(other.Launch))).Status, "A body that names another launch.");
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/hello", launch, token, "{\"launch\":\"" + launch + "\",\"pid\":1}")).Status, "Another process.");
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await fixture.Post("/agent/events", launch, token, "{\"launch\":\"" + launch + "\",\"events\":[{\"seq\":1,\"type\":\"open\",\"epoch\":1}]}")).Status, "The token opens nothing but the first request.");
+        Assert.AreEqual("starting", agent.State().State);
+
+        var hello = await fixture.Post("/agent/hello", launch, token, Hello(launch));
+        Assert.AreEqual(HttpStatusCode.OK, hello.Status);
+        var secret = hello.Body.GetProperty("secret").GetString()!;
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/hello", launch, token, Hello(launch))).Status, "The first request replayed.");
+
+        var events = "{\"launch\":\"" + launch + "\",\"events\":[{\"seq\":1,\"type\":\"open\",\"epoch\":1,\"sessionId\":\"s\"}]}";
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await fixture.Post("/agent/events", launch, null, events)).Status);
+        Assert.AreEqual(HttpStatusCode.Unauthorized, (await fixture.Post("/agent/events", other.Launch, secret, events.Replace(launch, other.Launch, StringComparison.Ordinal))).Status, "The secret of one launch opens no other.");
+        Assert.IsNull(agent.State().SessionId);
+
+        var accepted = await fixture.Post("/agent/events", launch, secret, events);
+        Assert.AreEqual(HttpStatusCode.OK, accepted.Status);
+        Assert.AreEqual(1, accepted.Body.GetProperty("ack").GetInt64());
+        Assert.AreEqual("s", agent.State().SessionId);
+        // The same request again, as after a lost answer: acknowledged, applied once.
+        var generation = agent.State().Generation;
+        Assert.AreEqual(1, (await fixture.Post("/agent/events", launch, secret, events)).Body.GetProperty("ack").GetInt64());
+        Assert.AreEqual(generation, agent.State().Generation);
+
+        // The host asks for the record as soon as a conversation opens: the agent finds the command waiting.
+        var poll = await fixture.Post("/agent/poll", launch, secret, "{\"launch\":\"" + launch + "\"}");
+        Assert.AreEqual("branch", poll.Body.GetProperty("commands")[0].GetProperty("type").GetString());
+        Assert.AreEqual(HttpStatusCode.NotFound, (await fixture.Post("/agent/other", launch, secret, "{\"launch\":\"" + launch + "\"}")).Status);
+    }
+
+    [TestMethod]
+    public async Task WhatAProgramSendsCannotBreakTheEndpointOrItsOwnLink()
+    {
+        await using var fixture = new Fixture();
+        var (_, agent, start) = fixture.StartPi();
+        var launch = agent.Launch;
+        var named = "{\"launch\":\"" + launch + "\"";
+
+        Assert.AreEqual(HttpStatusCode.RequestEntityTooLarge, (await fixture.Post("/agent/hello", launch, Token(start), named + ",\"pad\":\"" + new string('x', DesktopTerminalAgents.MaximumHelloBytes) + "\"}")).Status);
+        var secret = (await fixture.Post("/agent/hello", launch, Token(start), Hello(launch))).Body.GetProperty("secret").GetString();
+
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/events", launch, secret, "{\"launch\":1}")).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/events", launch, secret, "[]")).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await fixture.Post("/agent/result", launch, secret, named + ",\"id\":1,\"result\":{}}")).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await fixture.Post("/agent/events", launch, secret, named + ",\"events\":{\"seq\":\"x\"}}")).Status);
+        Assert.AreEqual(HttpStatusCode.OK, (await fixture.Post("/agent/events", launch, secret, named + ",\"events\":[1,null,{\"seq\":\"x\"},{\"seq\":1,\"type\":7,\"epoch\":\"e\"},{\"seq\":2,\"type\":\"message_update\",\"epoch\":-1,\"live\":{},\"text\":5}]}")).Status);
+        Assert.AreEqual(0, agent.Read(0).Rows.Length);
+        var accepted = await fixture.Post("/agent/events", launch, secret, named + ",\"events\":[{\"seq\":3,\"type\":\"open\",\"epoch\":1,\"sessionId\":\"s\"}]}");
+        Assert.AreEqual(HttpStatusCode.OK, accepted.Status, "The link still works.");
+        Assert.AreEqual("s", agent.State().SessionId);
+    }
+
+    [TestMethod]
+    public async Task AnAgentWhoseTerminalWasClosedIsToldToStop()
+    {
+        await using var fixture = new Fixture();
+        var (terminal, agent, start) = fixture.StartPi();
+        var secret = (await fixture.Post("/agent/hello", agent.Launch, Token(start), Hello(agent.Launch))).Body.GetProperty("secret").GetString();
+
+        terminal.Close();
+        var limit = DateTime.UtcNow + TestTime.Seconds(30);
+        while (fixture.Terminals.Find(terminal.Id) is not null)
+        {
+            Assert.IsTrue(DateTime.UtcNow < limit, "The terminal was not closed.");
+            await Task.Delay(10);
+        }
+
+        Assert.AreEqual(HttpStatusCode.Gone, (await fixture.Post("/agent/poll", agent.Launch, secret, "{\"launch\":\"" + agent.Launch + "\"}")).Status);
+        Assert.AreEqual(HttpStatusCode.Forbidden, (await fixture.Post("/agent/poll", agent.Launch, secret, "{\"launch\":\"" + agent.Launch + "\"}")).Status, "The launch is forgotten.");
+        Assert.IsNull(fixture.Agents.Find(terminal.Id));
+    }
+}

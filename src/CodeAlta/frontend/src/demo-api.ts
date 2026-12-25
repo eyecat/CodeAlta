@@ -246,6 +246,7 @@ const noBrowser = async () => ({ status: "unsupported", session: null, pageId: n
 export const browser = Object.freeze({ state: noBrowser, open: noBrowser, close: noBrowser, select: noBrowser, move: noBrowser, navigate: noBrowser, answerDialog: noBrowser,
   command: noBrowser, place: noBrowser, capture: async () => ({ status: "unavailable", image: null, width: 0, height: 0 }) });
 export const terminals = unavailableService("acknowledge", "attach", "close", "create", "detach", "input", "open", "profiles", "rename", "resize", "show", "watch");
+export const terminalAgents = unavailableService("available", "commands", "kinds", "send", "start", "watch");
 // The demo starts no session by itself: its automations tab says so.
 const noAutomations = async () => ({ status: "unavailable", paused: false, scanned: false, items: [], faults: [], runs: [], upcoming: [] });
 export const automations = Object.freeze({ list: noAutomations, refresh: noAutomations, save: unavailable, delete: unavailable, setEnabled: unavailable,

@@ -523,6 +523,7 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
         public DesktopChangesView? ChangesView;
         public DesktopEditorView? EditorView;
         public Terminals.DesktopTerminals? Terminals;
+        public Terminals.Agents.DesktopTerminalAgents? TerminalAgents;
         public GitIssuesService? GitIssues;
         public ModelCatalogService? Providers;
         public ProviderLoginService? ProviderLogin;
@@ -1114,6 +1115,7 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
             ("disk usage", async () => { if (state.DiskUsage is not null) await state.DiskUsage.DisposeAsync(); }), // A measurement stops; what it measured is not kept.
             ("sessions", async () => { if (state.Workspace is not null) await Task.WhenAll(state.Workspace.CloseImportsAsync(), state.Workspace.CloseSessionsAsync()); }),
             ("automations", async () => { if (state.Automations is not null) await state.Automations.DisposeAsync(); }), // Nothing more is started; sessions end with the host.
+            ("terminal agents", async () => { if (state.TerminalAgents is not null) await state.TerminalAgents.DisposeAsync(); }), // Nothing is listened to once the application exits.
             ("terminals", async () => { if (state.Terminals is not null) await state.Terminals.CloseAsync(); }), // The programs of the terminals end with the application.
             ("plugin reviews", () => { state.PluginManagement?.CloseReviews(); return ValueTask.CompletedTask; }),
             ("reminders", async () => { if (state.Reminders is not null) await state.Reminders.DisposeAsync(); }),
@@ -2090,6 +2092,9 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
         // while that folder is there, the folder of its project otherwise.
         builder.AddTerminalsService(new TerminalsService(state.Terminals!, host.ProjectCatalog, epoch,
             async (sessionId, token) => await SessionFolderAsync(host, sessionId, token).ConfigureAwait(false)));
+        // The agents that run as the program of a terminal: the terminals own their processes, this only listens to them.
+        state.TerminalAgents = new Terminals.Agents.DesktopTerminalAgents(state.Terminals!, Path.Combine(options.DataRoot, "terminal", "agents"));
+        builder.AddTerminalAgentsService(new TerminalAgentsService(state.TerminalAgents, host.ProjectCatalog, epoch));
         // The built-in browser of the sessions, where this system has one.
         builder.AddBrowserService(state.Browsers is not null ? new BrowserService(state.Browsers, epoch) : new BrowserService());
         // The cloud sessions of Claude Code: started in a terminal of the window, which is shown when Claude Code asks.

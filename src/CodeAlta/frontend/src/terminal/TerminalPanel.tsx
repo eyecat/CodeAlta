@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Button, InputGroup, PopoverNext } from "@blueprintjs/core";
+import { Button, InputGroup, PopoverNext, SegmentedControl } from "@blueprintjs/core";
 import type { TerminalItem } from "#neoastra";
 import { ActivitySpinner } from "../ActivitySpinner";
 import { AppIcon, type IconName } from "../AppIcon";
@@ -12,6 +12,8 @@ import { TerminalOptions } from "./TerminalOptions";
 import type { TerminalMatches, TerminalSearch } from "./TerminalSurface";
 import type { TerminalWorkspace } from "./terminalWorkspace";
 import { modalDialogOpen } from "../modalDialogs";
+import { AgentChat } from "./AgentChat";
+import type { AgentChats } from "./agentChats";
 
 const modalOpen = () => !!modalDialogOpen();
 
@@ -24,8 +26,12 @@ function Toggle({ icon, label, active, onChange }: { icon: IconName; label: stri
  * The tab of a terminal: a line that says what runs and where, and the terminal under it. The terminal belongs
  * to the application: closing the tab leaves it running, and it is listed under its project.
  */
-export function TerminalPanel({ workspace, id, terminal, visible, active, look, onLook, onActivate, onCreate, rename, onCloseTerminal }: {
+export function TerminalPanel({ workspace, id, terminal, visible, active, look, onLook, onActivate, onCreate, rename, onCloseTerminal, chats, onStartAgent }: {
   workspace: TerminalWorkspace; id: string;
+  /** The agents that run in terminals: a terminal that runs one has a Chat view beside its Console. */
+  chats?: AgentChats;
+  /** Starts an agent in a new terminal of the same project. */
+  onStartAgent?: (agent: string) => void;
   /** What the host says of the terminal; nothing once it is gone. */
   terminal: TerminalItem | undefined;
   /** Whether the tab is the one shown in its pane. */
@@ -54,6 +60,22 @@ export function TerminalPanel({ workspace, id, terminal, visible, active, look, 
   const progress = useSyncExternalStore(workspace.subscribe, () => workspace.progress(id));
   const system = useSyncExternalStore(workspace.hub.subscribe, workspace.hub.system);
   const latest = useRef({ search }); latest.current = { search };
+  // The agent the terminal runs, when it runs one, and which of its two views the tab shows. The view is a choice of
+  // the page: changing it tells the host and the program nothing, and the terminal stays as it is under the Chat.
+  const noAgents = (_listener: () => void) => () => { /* no agents */ };
+  const agent = useSyncExternalStore(chats?.subscribe ?? noAgents, () => chats?.kind(id) ?? null);
+  const view = useSyncExternalStore(chats?.subscribe ?? noAgents, () => agent ? chats?.view(id) ?? "console" : "console");
+  const chat = view === "chat";
+  const [agents, setAgents] = useState<readonly Readonly<{ id: string; name: string }>[]>([]);
+  // The page may have no host yet when the panel is first drawn (a page read again): both are asked once it has one.
+  const connected = useSyncExternalStore(chats?.subscribe ?? noAgents, () => chats?.connected() ?? false);
+  useEffect(() => { chats?.learn([id]); }, [chats, id, connected]);
+  useEffect(() => { let gone = false; void chats?.available().then(found => { if (!gone) setAgents(found); }); return () => { gone = true; }; }, [chats, connected]);
+  function showView(next: "console" | "chat") {
+    chats?.setView(id, next);
+    // Back in Console, the terminal takes the keyboard again and checks its size, which it kept.
+    if (next === "console") requestAnimationFrame(() => { workspace.surface(id)?.fit(); workspace.surface(id)?.focus(); });
+  }
 
   // The terminal of this tab: created the first time, shown here once its font is ready, and kept while the tab lasts.
   useLayoutEffect(() => {
@@ -83,9 +105,9 @@ export function TerminalPanel({ workspace, id, terminal, visible, active, look, 
 
   // The active tab takes the keyboard, unless something of the panel already has it.
   useEffect(() => {
-    if (!active || modalOpen() || root.current?.contains(document.activeElement) && document.activeElement !== root.current) return;
+    if (!active || chat || modalOpen() || root.current?.contains(document.activeElement) && document.activeElement !== root.current) return;
     void workspace.fonts().then(() => { if (!modalOpen()) workspace.surface(id)?.focus(); });
-  }, [active, workspace, id]);
+  }, [active, chat, workspace, id]);
 
   // The places a text is found at, in colors that are read on a dark and on a light terminal.
   const colors = () => document.documentElement.dataset.theme === "light" ? { match: "#f5df9a", active: "#f0b726" } : { match: "#5c4a14", active: "#8f6a12" };
@@ -146,7 +168,15 @@ export function TerminalPanel({ workspace, id, terminal, visible, active, look, 
         {running && <ActivitySpinner size={12} />}{state}</span>}
       {progress && progress.state !== 0 && <span className="terminal-progress" data-state={progress.state} role="progressbar" aria-valuemin={0} aria-valuemax={100}
         aria-valuenow={progress.state === 3 ? undefined : progress.value}><span style={{ width: `${progress.state === 3 ? 100 : Math.max(2, Math.min(100, progress.value))}%` }} /></span>}
+      {agent && <SegmentedControl className="terminal-agent-view" size="small" aria-label={t("View of the agent")} value={view}
+        options={[{ value: "console", label: t("Console"), icon: <AppIcon name="terminal" size={14} /> }, { value: "chat", label: t("Chat"), icon: <AppIcon name="assistant" size={14} /> }]}
+        onValueChange={value => showView(value === "chat" ? "chat" : "console")} />}
       <span className="terminal-actions">
+        {onStartAgent && agents.length > 0 && <PopoverNext placement="bottom-end" content={<div className="terminal-agent-menu" role="menu" aria-label={t("New agent terminal")}>
+          {agents.map(found => <Button key={found.id} role="menuitem" variant="minimal" size="small" alignText="start" fill className="bp6-popover-dismiss"
+            icon={<AppIcon name="assistant" size={15} />} onClick={() => onStartAgent(found.id)}>{found.name}</Button>)}</div>}>
+          <Button variant="minimal" size="small" icon={<AppIcon name="assistant" size={15} />} aria-label={t("New agent terminal")} title={t("New agent terminal")} aria-haspopup="menu" />
+        </PopoverNext>}
         <Button variant="minimal" size="small" icon={<AppIcon name="plus" size={15} />} aria-label={t("New terminal")} title={t("New terminal")} onClick={onCreate} />
         <Button variant="minimal" size="small" icon={<AppIcon name="search" size={15} />} active={finding} aria-label={t("Find")} title={`${t("Find")} (Ctrl+F)`}
           onClick={() => finding ? closeFind() : openFind()} />
@@ -158,10 +188,14 @@ export function TerminalPanel({ workspace, id, terminal, visible, active, look, 
       </span>
       {renaming && terminal && <TerminalRename terminal={terminal} rename={rename} onDone={() => { setRenaming(false); workspace.surface(id)?.focus(); }} />}
     </header>
-    <div className="terminal-host" ref={host} onContextMenu={event => {
-      event.preventDefault();
-      setMenu({ at: { x: event.clientX, y: event.clientY }, selection: !!workspace.surface(id)?.selection });
-    }} />
+    <div className="terminal-body">
+      {/* Under the Chat the terminal keeps its place and its size: it is neither resized nor told anything, and takes no key and no pointer. */}
+      <div className="terminal-host" ref={host} inert={chat} data-covered={chat} onContextMenu={event => {
+        event.preventDefault();
+        setMenu({ at: { x: event.clientX, y: event.clientY }, selection: !!workspace.surface(id)?.selection });
+      }} />
+      {agent && chat && chats && <AgentChat chats={chats} id={id} name={agent.name} active={active} onConsole={() => showView("console")} />}
+    </div>
     {finding && <div className="terminal-find" role="search">
       <InputGroup inputRef={findInput} size="small" className="terminal-find-query" value={search.text} placeholder={t("Find")} aria-label={t("Find")}
         onChange={event => change({ ...search, text: event.target.value })}

@@ -106,6 +106,8 @@
   <ItemGroup>
     <!-- The catalog of the built-in settings: the page reads it for its search, the host for agents and the index. -->
     <EmbeddedResource Include="frontend/src/settings/builtInSettings.json" LogicalName="CodeAlta.Desktop.Settings.builtInSettings.json" />
+    <!-- What an agent is started with in a terminal, for one launch: see Desktop/Terminals/Agents. -->
+    <EmbeddedResource Include="Desktop/Terminals/Agents/Resources/pi-link.ts" LogicalName="CodeAlta.Desktop.Terminals.Agents.pi-link.ts" />
     <EmbeddedResource Include="Desktop/Artifacts/artifactHelper.js" LogicalName="CodeAlta.Desktop.Artifacts.artifactHelper.js" />
   </ItemGroup>
   <!-- The per-runtime builds of a pack run in parallel, and the page is the same for all of them. Only the
