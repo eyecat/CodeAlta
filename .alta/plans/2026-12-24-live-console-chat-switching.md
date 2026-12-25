@@ -253,12 +253,12 @@ in Console.
 ## Capability matrix (researched 2026-12-24)
 
 What each agent can give through a mechanism it supports, for a process started as the program of a terminal. Evidence:
-**R** run on the real CLI here, **S** read in its source, **D** its documentation only. Nothing but the Pi command
-observer has been run end to end yet; a cell is a plan until its adapter passes the acceptance scenario.
+**R** run on the real CLI here, **S** read in its source, **D** its documentation only. Pi is the only adapter built: its row was run end to end
+in the developer instance where it says R. Every other row is a plan until its adapter passes the acceptance scenario.
 
 | Agent (version) | History | Live text | Tool events | Lifecycle | Identity | Submit | While busy | Commands | Skills | Approvals |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Pi 1.11.0 | yes, in process (D) | yes (D) | yes (D) | yes (D) | session, file, leaf (R) | in-process API (D) | waits for the answer and its tools (D) | full native list (R) | in the list (R) | extension prompts only (D) |
+| Pi 1.11.0 | yes, in process (R) | yes (R) | yes (D; no tool ran in the live scenario) | yes (R) | session, file, leaf (R) | in-process API (R) | waits for the answer and its tools (R) | full native list (R) | in the list, expanded when sent (R) | extension prompts only (D) |
 | Oh My Pi 19.8.14 | yes (S) | yes (S) | yes (S) | yes (S) | session, file, leaf (S) | in-process API (S) | steers by default, can queue (S) | native list, unproven (S) | yes (S) | yes, own events (S) |
 | Codex CLI 0.180.0 | yes, protocol (S) | yes, same server (S) | yes (S) | yes (S) | thread; switch by the TUI unknown | protocol (S) | Enter steers, Tab queues (S) | skills only; built-ins not listed (S) | yes (S) | yes (S) |
 | Grok Build 1.0.116 | yes (S) | leader mode only (S) | leader mode (S) | yes (S) | session; no branch id | leader mode (S) | queues; steer by setting (S) | server commands; pager-local ones not (D) | yes (S) | leader mode (S) |
@@ -333,15 +333,24 @@ terminal with Console only.
 
 ## Steps
 
-- [ ] Core: start time of the process of a `PseudoTerminal` (Linux `/proc`, macOS `proc_pidinfo`, Windows process times).
-- [ ] Host: `ITerminalAgentAdapter`, registry, detection; `TerminalAgent` beside `DesktopTerminal`; `agents`/`start` RPC.
-- [ ] Host: `TerminalAgentLink` (endpoint, hello, per-connection secret, bounds) with tests of forged, replayed and late requests.
-- [ ] Pi extension (TypeScript resource, built with the frontend): events, close-before-change, long-poll commands.
-- [ ] Host: `LiveConversation` (sequence, coalescing, reconciliation, generation) with tests of duplicate, reordered, missing events.
-- [ ] Page: selector, Chat surface over the mounted terminal, timeline mapping. **Vertical slice: Pi, read-only Chat, switching during a turn.**
-- [ ] Host and page: `InputRouter` (in-process route), draft store, send states.
-- [ ] Host and page: `ICommandSource`, Pi observer, picker.
-- [ ] Other adapters by verified capability; PTY input route where an agent has no API.
-- [ ] Mock slow provider for Pi; live scenario with process evidence and screenshots.
-- [ ] User guide page (`site/docs`), `doc/desktop.md` (the terminal agent boundary).
-- [ ] Independent review: ownership, stale targets, approvals, the link.
+- [x] Start time of the process of the program: read by `TerminalAgent.StartTime` through `System.Diagnostics.Process`, at launch and before each hello and send. Not moved into `PseudoTerminal`.
+- [x] Host: `TerminalAgentAdapter`, registry and detection (`DesktopTerminalAgents`); `TerminalAgent` beside `DesktopTerminal`; RPC `terminalAgents`.
+- [x] Host: the link (endpoint, hello, secret per launch, bounds) in `DesktopTerminalAgents`, with tests of forged, replayed and late requests (`DesktopTerminalAgentsTests`).
+- [x] Pi extension (`Resources/pi-link.ts`, an embedded resource Pi loads as it is): events, close-before-change, long-poll commands.
+- [x] Host: the conversation of a launch (sequence, reconciliation, generation) in `TerminalAgent`, with tests of duplicate, late and missing events (`TerminalAgentTests`).
+- [x] Page: selector, Chat surface over the mounted terminal, timeline mapping (`terminal/AgentChat.tsx`, `agentChats.ts`).
+- [x] Host and page: in-process input route (`TerminalAgent.SendAsync`), draft store, send states. A command of Pi's terminal interface is told apart by Pi itself (listed by its interface, not among `pi.getCommands()`), put in its editor and shown in Console.
+- [x] Host and page: commands of the running agent (`TerminalAgent.CommandsAsync`), Pi observer, picker.
+- [ ] Other adapters by verified capability; PTY input route where an agent has no API. Not started: Pi is the only adapter.
+- [x] Mock slow provider for Pi; live scenario with process evidence and screenshots.
+- [x] User guide (`site/docs/workspace/code.md`), `doc/desktop.md` (the terminal agent boundary).
+- [x] Independent review: ownership, stale targets, approvals, the link. Fixed from it: the token moved from the
+  environment to a file the program reads once and deletes; a send the agent already took is reported uncertain,
+  never refused, when the conversation changes or the wait ends; a conversation opened while another was being read
+  is read; a failed read is asked again; what the agent says of a conversation the host was never told of retires
+  the one held; the extension sends the last state of a message instead of every one, cuts requests by size and opens
+  the conversation again after it dropped events; the host bounds rows, text and tool calls itself; a request of any
+  shape only loses itself; agents of closed terminals are let go.
+- Open from the review: a first request whose answer is lost leaves that launch without Chat until Pi restarts (the
+  token is spent); on Windows `pi` resolves to a script, so the process the terminal starts may not be the one that
+  reports (not tried); the process a first request names is what the program says of itself.
