@@ -411,6 +411,19 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   an identifier of the host), it retires the conversation and stops Chat, and goes on passing the messages: the
   Console is not affected. A message from Chat is sent once; an answer that does not say it was taken or refused is
   reported as uncertain.
+  Claude Code has nothing that reports from inside its interface either, and no server to stand in front of. The
+  host listens to what Claude Code documents (`ClaudeLink`): hooks given for the launch with `--settings`, posted to
+  a loopback address of that launch with a credential that is in the settings file (only the user reads it, and it
+  is deleted with the launch) and not in the environment, which Claude Code gives every tool it runs; and its
+  transcript, read as it grows. `ClaudeConversation` turns both into the events every agent reports with: the hooks
+  say what happens now (a prompt was taken, the answer grows by lines, a tool runs, something is asked), the
+  transcript is the record, and a row that was shown is replaced by its recorded line by its place, never by its
+  text. A message of Chat is pasted in the terminal; Enter is pressed only once the screen shows the paste, so that a
+  screen that takes no text is never answered by mistake, and the message is delivered when the `UserPromptSubmit`
+  hook says so, uncertain when it does not. The hook of a permission request is held while Console shows the same
+  question: an answer chosen in Chat is what the hook is answered with, an answer given in Console ends it, and a
+  hook that is lost leaves the question to Console. The list after a slash is read from the command and skill files
+  of the folder and of the user (`ClaudeCommands`); no second Claude Code is started to list more.
 
 ## The MCP server and the UI tools
 

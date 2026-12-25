@@ -193,7 +193,7 @@ You see what the agent types and can type yourself. A terminal an agent created 
 
 ## A terminal agent as a chat
 
-CodeAlta Desktop can run a terminal coding agent (Pi, Oh My Pi or Codex) in a terminal and show the same running agent in two ways:
+CodeAlta Desktop can run a terminal coding agent (Pi, Oh My Pi, Codex or Claude Code) in a terminal and show the same running agent in two ways:
 
 - **Console** is the agent's own terminal interface, as in any terminal.
 - **Chat** shows its conversation as messages, with a box to write the next one.
@@ -201,8 +201,9 @@ CodeAlta Desktop can run a terminal coding agent (Pi, Oh My Pi or Codex) in a te
 Start one with the agent button of a terminal's header, then pick the agent. The list has the agents CodeAlta finds on your `PATH`. Switch with **Console** and **Chat** in the header at any time, also while the agent answers: nothing restarts, and the answer goes on in the other view.
 
 - A message sent from Chat while the agent works is taken after what it does now. Codex takes it at once, as when you press Enter in its Console: the answer being written starts again with your message.
-- Type `/` in Chat to choose among the commands, prompt templates and skills the running agent lists. A command that runs only in the agent's own interface, such as its settings, is put in its Console for you to run there. With Oh My Pi, that is every command. Codex lists no commands: Chat offers none, and you type them in Console.
-- When the agent asks a question in its Console, Chat says so and waits.
+- Type `/` in Chat to choose among the commands, prompt templates and skills the running agent lists. A command that runs only in the agent's own interface, such as its settings, is put in its Console for you to run there. With Oh My Pi, that is every command. Codex lists no commands: Chat offers none, and you type them in Console. For Claude Code, Chat lists the commands and skills of the project's and your own `.claude` folders; its built-in commands and those of its plugins are not listed, and one you type in Chat is put in its Console.
+- When the agent asks a question in its Console, Chat says so and waits. With Claude Code, Chat also shows a tool's request to run with **Allow** and **Deny**, and a question with one choice with its options; answer in either view.
+- Claude Code takes a message from Chat as if you had pasted it in its Console and pressed Enter. If its Console shows something else than its prompt, such as a question of its own, Chat does not send and tells you to answer there first.
 - A draft written for a conversation the agent has left (a new or resumed session) is kept and not sent until you choose **Send it here**.
 
 An agent you start yourself from a shell prompt has its Console only.
