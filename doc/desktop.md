@@ -404,7 +404,13 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   interface a loopback address to connect to (`CodexRelay`): one connection, for the token of the launch, and no
   other is accepted. Every message is passed on unchanged and read on its way (`CodexConversation`), so the host
   knows the thread the Console shows from the requests of the interface itself, and what Chat sends goes to the
-  app-server on that same connection.
+  app-server on that same connection. The relay never waits for either side while it holds a lock: one task writes a
+  bounded queue to the app-server (started through `ChildProcess`), one other writes to the interface, and a message
+  or a queue larger than its bound ends the relay. When the host can no longer be sure of the thread the Console
+  shows (a frame that is not one JSON object, more pending requests or questions than are kept, a request that uses
+  an identifier of the host), it retires the conversation and stops Chat, and goes on passing the messages: the
+  Console is not affected. A message from Chat is sent once; an answer that does not say it was taken or refused is
+  reported as uncertain.
 
 ## The MCP server and the UI tools
 

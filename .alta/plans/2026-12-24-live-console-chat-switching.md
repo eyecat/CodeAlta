@@ -307,6 +307,20 @@ Ordered by what can be built without leaving the invariants.
     withdrawn (`message_discard`). An approval (`item/commandExecution/requestApproval`) makes Chat wait until the
     interface answers it. The record is read with `thread/turns/list` (`itemsView: full`), which a thread that has
     no turn yet refuses. There is no `thread/queue/add`: a message sent while Codex works can only join the turn.
+  - **After the independent review (2026-12-25, 15 findings, all addressed).** The app-server is started through
+    `ChildProcess`; one task writes a bounded queue to it, so no lock is held across a pipe and exit cannot hang on
+    one; its output is read as bounded lines. A frame of the interface is queued before the state it changes is told.
+    A message is sent once: a rejection (`-32600`) is "failed", any other error or an answer that names no turn is
+    "uncertain", and a request the app-server did not answer in 30 s is forgotten. `thread/reverted` and
+    `thread/compacted` close the conversation and open another one in the same thread, so a draft for the history
+    before is held. Request identifiers are compared by value. A resume of the thread shown tells its status and
+    model again; `thread/settings/updated` tells the model. The record is read by pages until the rows asked for are
+    there (8 pages at most). When the relay cannot follow (unreadable frame, full tables, an identifier of the host
+    used by the interface) it stops Chat and keeps passing messages. A relay stays registered until what it ran has
+    ended, and an exit waits for it.
+  - **Still open from that review.** If the app-server exits by itself, processes it started and detached are not
+    ended: its exit is watched and its tree is ended while it lives, but there is no process group or job for it.
+    A process of the same user that can read the environment of the interface could connect first with its token.
   - **Limits.** The app-server lists no command of the interface and skills are named with `$`, not `/`: Chat
     offers no list, and refuses a line that is one command name (`/model`) instead of sending it to the model. The
     token of the connection stays in the environment of the interface; it is spent by the first connection. The
