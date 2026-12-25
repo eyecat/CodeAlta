@@ -11,6 +11,8 @@ internal sealed class ClaudeOutput
     public List<JsonObject> Events { get; } = [];
     /// <summary>Answers to commands of the host, by the identifier of the command.</summary>
     public List<(string Command, JsonObject Result)> Results { get; } = [];
+    /// <summary>The decisions of questions the link holds, by the name of the question: what the hook is answered.</summary>
+    public List<(string Question, JsonObject Decision)> Decisions { get; } = [];
     /// <summary>What is typed in the terminal: a text, pasted, and whether Enter follows it.</summary>
     public List<(string Text, bool Enter)> Typed { get; } = [];
     /// <summary>Whether the transcript is to be read from its start: another conversation was opened.</summary>
@@ -50,7 +52,8 @@ internal sealed class ClaudeConversation
     private readonly Dictionary<string, Writing> _writing = new(StringComparer.Ordinal);
     private readonly List<Writing> _unrecorded = [];
     private readonly Dictionary<string, (string Name, string Arguments)> _tools = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _questions = new(StringComparer.Ordinal);
+    // The questions that are open, the oldest first, each with what it asks when Chat can answer it.
+    private readonly List<(string Id, JsonObject? Shown, string? Input)> _questions = [];
     private readonly HashSet<string> _running = new(StringComparer.Ordinal);
     private string? _session, _path, _model;
     private long _epoch, _live;
@@ -106,7 +109,7 @@ internal sealed class ClaudeConversation
             _model = model;
             Emit(output, "model", new JsonObject { ["model"] = new JsonObject { ["id"] = model } });
         }
-        var (busy, asking) = (Busy, _questions.Count > 0);
+        var (busy, asking, told) = (Busy, _questions.Count > 0, false);
         // Whatever follows a question says it was answered, but what only tells of it.
         if (name is not ("PermissionRequest" or "Notification" or "PreToolUse")) _questions.Clear();
         switch (name)
@@ -143,16 +146,45 @@ internal sealed class ClaudeConversation
                 }
                 break;
             case "PermissionRequest":
-                if (question is not null && _questions.Count < MaximumRemembered) _questions.Add(question);
+                if (question is not null && _questions.Count < MaximumRemembered)
+                {
+                    var (shown, given) = Asked(question, hook);
+                    _questions.Add((question, shown, given));
+                    told = true;
+                }
                 break;
         }
-        if (busy != Busy || asking != (_questions.Count > 0)) State(output);
+        if (busy != Busy || asking != (_questions.Count > 0) || told) State(output);
+    }
+
+    // What a question asks, in words Chat can show, when one answer settles it: a tool that asks to run, or one
+    // question with one choice. Anything else is answered in Console.
+    private static (JsonObject? Shown, string? Input) Asked(string question, JsonElement hook)
+    {
+        var tool = Text(hook, "tool_name") ?? string.Empty;
+        var input = hook.TryGetProperty("tool_input", out var given) && given.ValueKind == JsonValueKind.Object ? given : default;
+        if (tool == "AskUserQuestion")
+        {
+            if (!input.TryGetProperty("questions", out var questions) || questions.ValueKind != JsonValueKind.Array || questions.GetArrayLength() != 1) return (null, null);
+            var one = questions[0];
+            if (Flag(one, "multiSelect") || Text(one, "question") is not { Length: > 0 } asked || !one.TryGetProperty("options", out var options) || options.ValueKind != JsonValueKind.Array) return (null, null);
+            var labels = new JsonArray();
+            foreach (var option in options.EnumerateArray())
+            {
+                if (Text(option, "label") is { Length: > 0 } label) labels.Add(label);
+            }
+            return labels.Count == 0 || labels.Count > TerminalAgent.MaximumOptions ? (null, null)
+                : (new JsonObject { ["id"] = question, ["kind"] = "choice", ["title"] = Text(one, "header") ?? string.Empty, ["text"] = asked, ["options"] = labels }, input.GetRawText());
+        }
+        // A plan to approve has its own screen, with more than yes and no.
+        if (tool is "ExitPlanMode" or "") return (null, null);
+        return (new JsonObject { ["id"] = question, ["kind"] = "permission", ["title"] = tool, ["text"] = Clip(Arguments(input), TerminalAgent.MaximumQuestionText) }, null);
     }
 
     /// <summary>A request the link held was let go: Claude Code no longer waits for it.</summary>
     internal void Answered(string question, ClaudeOutput output)
     {
-        if (_questions.Remove(question) && _questions.Count == 0 && _open) State(output);
+        if (_questions.RemoveAll(asked => asked.Id == question) > 0 && _open) State(output);
     }
 
     /// <summary>Reads lines Claude Code appended to the transcript, the oldest first.</summary>
@@ -182,6 +214,11 @@ internal sealed class ClaudeConversation
         if (Text(command, "id") is not { } id) return;
         var epoch = command.TryGetProperty("epoch", out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number) ? number : -1;
         if (!_open || epoch != _epoch) { output.Results.Add((id, Refused("stale"))); return; }
+        if (Text(command, "type") == "answer")
+        {
+            Answer(id, Text(command, "question") ?? string.Empty, Text(command, "answer") ?? string.Empty, output);
+            return;
+        }
         if (Text(command, "type") != "send") { output.Results.Add((id, new JsonObject { ["status"] = "unavailable" })); return; }
         var text = Text(command, "text") ?? string.Empty;
         if (text.Trim().Length == 0) { output.Results.Add((id, Refused("empty"))); return; }
@@ -199,6 +236,27 @@ internal sealed class ClaudeConversation
         }
         _sending = (id, text, _milliseconds(), Busy);
         output.Typed.Add((pasted, true));
+    }
+
+    // The answer the user chose in Chat is what the hook of the question is answered with. Claude Code then closes
+    // the same question in Console.
+    private void Answer(string command, string question, string answer, ClaudeOutput output)
+    {
+        if (_questions.Count == 0 || _questions[0].Id != question || _questions[0].Shown is not { } shown) { output.Results.Add((command, Refused("not_asked"))); return; }
+        JsonObject decision;
+        if (shown["kind"]!.GetValue<string>() == "choice")
+        {
+            if (JsonNode.Parse(_questions[0].Input!) is not JsonObject input) { output.Results.Add((command, Refused("unreadable"))); return; }
+            input["answers"] = new JsonObject { [shown["text"]!.GetValue<string>()] = answer };
+            decision = new JsonObject { ["behavior"] = "allow", ["updatedInput"] = input };
+        }
+        else if (answer == "allow") decision = new JsonObject { ["behavior"] = "allow" };
+        else if (answer == "deny") decision = new JsonObject { ["behavior"] = "deny", ["message"] = "The user denied this in CodeAlta." };
+        else { output.Results.Add((command, Refused("invalid"))); return; }
+        _questions.RemoveAt(0);
+        output.Decisions.Add((question, decision));
+        output.Results.Add((command, new JsonObject { ["status"] = "answered" }));
+        State(output);
     }
 
     /// <summary>The message was not sent: the terminal did not take it, or showed no place to type it and Enter was not pressed.</summary>
@@ -289,7 +347,13 @@ internal sealed class ClaudeConversation
         _questions.Clear();
     }
 
-    private void State(ClaudeOutput output) => Emit(output, "state", new JsonObject { ["busy"] = Busy, ["asking"] = _questions.Count > 0 });
+    private void State(ClaudeOutput output)
+    {
+        var state = new JsonObject { ["busy"] = Busy, ["asking"] = _questions.Count > 0 };
+        // The oldest question is the one Console shows first.
+        if (_questions.Count > 0 && _questions[0].Shown is { } shown) state["question"] = shown.DeepClone();
+        Emit(output, "state", state);
+    }
 
     // Answers what the tool is asked the first time the call is seen, null after.
     private string? Remember(string call, string tool, JsonElement input)

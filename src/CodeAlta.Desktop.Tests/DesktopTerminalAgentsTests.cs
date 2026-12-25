@@ -339,6 +339,32 @@ public sealed class DesktopTerminalAgentsTests
         Assert.AreEqual(HttpStatusCode.OK, await asked.WithinAsync(TestTime.Seconds(30)));
         await WaitFor(() => agent.State().State == "working");
 
+        // A question Chat answers: the hook that was held is given the decision, and Claude Code closes the question in Console.
+        async Task<string> Asked()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent("{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"s1\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}", Encoding.UTF8, "application/json"),
+            };
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+            using var response = await http.SendAsync(request).WithinAsync(TestTime.Seconds(30));
+            return await response.Content.ReadAsStringAsync();
+        }
+        var held = Asked();
+        await WaitFor(() => agent.State().Question is { Kind: "permission", Title: "Bash", Text: "ls" });
+        var question = agent.State().Question!.Id;
+        Assert.AreEqual("invalid", (await agent.AnswerAsync(generation, question, "perhaps").WithinAsync(TestTime.Seconds(30))).Reason);
+        Assert.AreEqual("stale", (await agent.AnswerAsync(generation + 1, question, "allow").WithinAsync(TestTime.Seconds(30))).Reason);
+        Assert.AreEqual("answered", (await agent.AnswerAsync(generation, question, "allow").WithinAsync(TestTime.Seconds(30))).Status);
+        using (var decided = JsonDocument.Parse(await held.WithinAsync(TestTime.Seconds(30))))
+        {
+            var output = decided.RootElement.GetProperty("hookSpecificOutput");
+            Assert.AreEqual("PermissionRequest", output.GetProperty("hookEventName").GetString());
+            Assert.AreEqual("allow", output.GetProperty("decision").GetProperty("behavior").GetString());
+        }
+        await WaitFor(() => agent.State() is { State: "working", Question: null });
+        Assert.AreEqual("not_asked", (await agent.AnswerAsync(generation, question, "allow").WithinAsync(TestTime.Seconds(30))).Reason);
+
         // The file of the hooks goes with the launch.
         fixture.Programs[^1].End(0);
         await WaitFor(() => !File.Exists(settings));

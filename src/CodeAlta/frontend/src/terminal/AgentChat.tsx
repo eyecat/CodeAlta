@@ -97,6 +97,13 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
     input.current?.focus();
   }
 
+  // One answer at a time: the question leaves when the host says the agent no longer asks it.
+  const [answering, setAnswering] = useState(false);
+  function answer(value: string) {
+    setAnswering(true);
+    void chats.answer(id, value).finally(() => setAnswering(false));
+  }
+
   // A command that runs in the interface of the terminal is shown where it runs.
   function send() { void chats.send(id).then(status => { if (status === "console") onConsole(); }); }
 
@@ -104,7 +111,7 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
   const status = !state || state.state === "starting" ? t("{agent} is starting. Until it reports, it is in Console.", agent)
     : state.state === "ended" ? t("{agent} has ended.", agent)
     : state.state === "unknown" ? t("{agent} no longer reports. It may still run: see Console.", agent)
-    : state.state === "asking" ? t("{agent} waits for an answer in Console.", agent)
+    : state.state === "asking" ? state.question ? t("{agent} asks. Answer here or in Console.", agent) : t("{agent} waits for an answer in Console.", agent)
     : state.state === "changing" ? t("The conversation is changing.") : null;
   const notice = draft.notice;
   const noticeText = !notice ? null : notice.status === "queued" ? state?.state === "working" ? t("Sent. The agent takes it after what it does now.") : null
@@ -126,6 +133,18 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
       {status && <div className="agent-chat-status" role="status">
         <span>{status}</span>
         <Button size="small" variant="minimal" onClick={onConsole}>{t("Console")}</Button>
+      </div>}
+      {state?.state === "asking" && state.question && <div className="agent-chat-question" role="group" aria-label={state.question.title || t("Question")}>
+        {state.question.title && <strong>{state.question.title}</strong>}
+        {state.question.text && <pre>{state.question.text}</pre>}
+        <div className="agent-chat-answers">
+          {state.question.kind === "choice"
+            ? state.question.options.map(option => <Button key={option} size="small" disabled={answering} onClick={() => answer(option)}>{option}</Button>)
+            : <>
+              <Button size="small" intent="primary" disabled={answering} onClick={() => answer("allow")}>{t("Allow")}</Button>
+              <Button size="small" disabled={answering} onClick={() => answer("deny")}>{t("Deny")}</Button>
+            </>}
+        </div>
       </div>}
       {state?.state === "working" && <div className="agent-chat-status" role="status"><ActivitySpinner size={12} /><span>{t("Working")}</span></div>}
       {draft.text && !current && !draft.sending && <div className="agent-chat-status" data-kind="warning" role="alert">

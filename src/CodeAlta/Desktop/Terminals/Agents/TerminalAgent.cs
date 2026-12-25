@@ -80,8 +80,17 @@ internal sealed class AgentRow
 /// <param name="Revision">The revision of the conversation.</param>
 /// <param name="Reset">The revision at which the rows were last replaced as a whole.</param>
 /// <param name="CommandsRevision">Changes when the agent says its commands changed.</param>
+/// <param name="Question">What the agent asks now, when it says what and can be answered from the host; null otherwise.</param>
 internal sealed record AgentState(string Launch, long Generation, string State, bool Linked, bool Consistent, string? SessionId, string? Model,
-    int ProcessId, long ProcessStarted, bool More, long Revision, long Reset, long CommandsRevision);
+    int ProcessId, long ProcessStarted, bool More, long Revision, long Reset, long CommandsRevision, AgentQuestion? Question = null);
+
+/// <summary>Something the agent asks the user, which the host can answer for the user.</summary>
+/// <param name="Id">What names the question for its answer.</param>
+/// <param name="Kind"><c>permission</c> (allowed or denied) or <c>choice</c> (one of <paramref name="Options"/>).</param>
+/// <param name="Title">What it is about: the tool that asks to run, the heading of a choice.</param>
+/// <param name="Text">What is asked: what the tool would do, the question.</param>
+/// <param name="Options">The answers of a choice, as the agent words them.</param>
+internal sealed record AgentQuestion(string Id, string Kind, string Title, string Text, IReadOnlyList<string> Options);
 
 /// <summary>What came of sending a message to an agent.</summary>
 /// <param name="Status"><c>delivered</c>, <c>queued</c>, <c>refused</c>, <c>uncertain</c> or <c>failed</c>.</param>
@@ -111,6 +120,8 @@ internal sealed class TerminalAgent
     internal static readonly TimeSpan CommandPatience = TimeSpan.FromSeconds(20);
     /// <summary>How long the request of an agent that waits for commands is held.</summary>
     internal static readonly TimeSpan PollHold = TimeSpan.FromSeconds(25);
+    /// <summary>The most answers of a choice, and the most characters of what is asked, that are kept.</summary>
+    internal const int MaximumOptions = 8, MaximumQuestionText = 4 * 1024;
     /// <summary>The most commands that wait for an agent.</summary>
     internal const int MaximumPendingCommands = 64;
 
@@ -133,6 +144,7 @@ internal sealed class TerminalAgent
     private string? _secret;
     private long _sequence, _generation = 1, _revision = 1, _reset = 1, _commandsRevision = 1, _epoch = -1;
     private bool _open, _consistent, _busy, _asking, _more, _ended;
+    private AgentQuestion? _question;
     private long _loadingGeneration;
     private int _loadFailures;
     private string? _sessionId, _sessionFile, _leafId, _model;
@@ -252,7 +264,8 @@ internal sealed class TerminalAgent
     {
         var linked = _secret is not null && !_ended && _time.GetElapsedTime(_linkSeen) < PollHold + TimeSpan.FromSeconds(15);
         var state = _ended ? "ended" : _secret is null ? "starting" : !linked ? "unknown" : !_open ? "changing" : _asking ? "asking" : _busy ? "working" : "idle";
-        return new AgentState(Launch, _generation, state, linked, _consistent && _open, _sessionId, _model, ProcessId, ProcessStarted, _more, _revision, _reset, _commandsRevision);
+        return new AgentState(Launch, _generation, state, linked, _consistent && _open, _sessionId, _model, ProcessId, ProcessStarted, _more, _revision, _reset, _commandsRevision,
+            state == "asking" ? _question : null);
     }
 
     /// <summary>What the agent gives now, each capability on its own.</summary>
@@ -399,6 +412,7 @@ internal sealed class TerminalAgent
             (_sessionId, _sessionFile, _leafId) = (Text(item, "sessionId"), Text(item, "sessionFile"), Text(item, "leafId"));
             _busy = Flag(item, "busy");
             _asking = Flag(item, "asking");
+            _question = _asking ? QuestionOf(item) : null;
             _model = ModelOf(item);
             _loadFailures = 0;
             _rows.Clear();
@@ -446,6 +460,7 @@ internal sealed class TerminalAgent
             case "state":
                 _busy = Flag(item, "busy");
                 _asking = Flag(item, "asking");
+                _question = _asking ? QuestionOf(item) : null;
                 break;
             case "model":
                 _model = ModelOf(item);
@@ -757,6 +772,36 @@ internal sealed class TerminalAgent
         catch (InvalidOperationException exception) { return new("refused", exception.Message); }
     }
 
+    /// <summary>Answers what the agent asks, for the user who chose the answer in Chat.</summary>
+    /// <param name="generation">The conversation the question was shown in.</param>
+    /// <param name="question">The question, as the state named it.</param>
+    /// <param name="answer"><c>allow</c> or <c>deny</c> for a permission; the option, in its words, for a choice.</param>
+    /// <returns><c>answered</c>, or <c>refused</c> with why: nothing is answered twice, and nothing the agent no longer asks.</returns>
+    public async Task<AgentSendResult> AnswerAsync(long generation, string question, string answer)
+    {
+        ArgumentNullException.ThrowIfNull(question);
+        ArgumentNullException.ThrowIfNull(answer);
+        Task<JsonElement> task;
+        lock (_gate)
+        {
+            if (_ended) return new("refused", "ended");
+            if (_secret is null) return new("refused", "not_linked");
+            if (generation != _generation || !_open) return new("refused", "stale");
+            // Only what is asked now, and only with an answer it offers.
+            if (!_asking || _question is not { } asked || asked.Id != question) return new("refused", "not_asked");
+            if (asked.Kind == "choice" ? !asked.Options.Contains(answer) : answer is not ("allow" or "deny")) return new("refused", "invalid");
+            if (!ProcessIsTheSame()) return new("refused", "process_changed");
+            task = EnqueueLocked(new JsonObject { ["type"] = "answer", ["epoch"] = _epoch, ["question"] = question, ["answer"] = answer });
+        }
+        try
+        {
+            var result = await task.ConfigureAwait(false);
+            return new(Text(result, "status") == "answered" ? "answered" : "refused", Text(result, "reason"));
+        }
+        catch (TimeoutException) { return new("refused", "no_answer"); }
+        catch (InvalidOperationException exception) { return new("refused", exception.Message); }
+    }
+
     /// <summary>The commands the running agent lists for what follows a slash.</summary>
     /// <param name="generation">The conversation the list is for.</param>
     /// <param name="query">What was typed after the slash.</param>
@@ -815,6 +860,24 @@ internal sealed class TerminalAgent
 
     private static bool Flag(JsonElement item, string name)
         => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
+
+    // What the agent asks, when it says so in words the page can show: bounded, whatever the agent sends.
+    private static AgentQuestion? QuestionOf(JsonElement item)
+    {
+        if (!item.TryGetProperty("question", out var question) || question.ValueKind != JsonValueKind.Object || Text(question, "id") is not { Length: > 0 and <= 128 } id) return null;
+        var options = new List<string>();
+        if (question.TryGetProperty("options", out var given) && given.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var option in given.EnumerateArray().Take(MaximumOptions))
+            {
+                if (option.ValueKind == JsonValueKind.String && option.GetString() is { Length: > 0 } label) options.Add(Clip(label, 200));
+            }
+        }
+        var kind = Text(question, "kind") == "choice" ? "choice" : "permission";
+        return kind == "choice" && options.Count == 0 ? null : new AgentQuestion(id, kind, Clip(Text(question, "title") ?? string.Empty, 200), Clip(Text(question, "text") ?? string.Empty, MaximumQuestionText), options);
+    }
+
+    private static string Clip(string text, int maximum) => text.Length <= maximum ? text : text[..maximum];
 
     private static string? ModelOf(JsonElement item)
         => item.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object ? Text(model, "id") : null;

@@ -2,7 +2,7 @@
 // Nothing here knows an agent by its name: what an agent gives is in its capabilities.
 import type { TerminalAgentEvent, TerminalAgentRow, TerminalAgentStateItem, terminalAgents } from "#neoastra";
 
-export type AgentChatApi = Pick<typeof terminalAgents, "available" | "start" | "kinds" | "watch" | "send" | "commands">;
+export type AgentChatApi = Pick<typeof terminalAgents, "available" | "start" | "kinds" | "watch" | "send" | "commands" | "answer">;
 export type AgentRowView = Readonly<Omit<TerminalAgentRow, "textFrom">>;
 /** The conversation a draft was written for; null when none was known. */
 export type DraftTarget = Readonly<{ launch: string; generation: number }> | null;
@@ -184,6 +184,13 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
       drafts.set(id, taken ? { ...emptyDraft, notice } : { text, target: notice.status === "uncertain" ? null : target, sending: false, notice });
       notify();
       return notice.status;
+    },
+    /** Answers what the agent asks, for the question the page shows. The status the host gave, or null when nothing was asked. */
+    async answer(id: string, answer: string) {
+      const state = conversations.get(id)?.state, host = epoch;
+      if (!state?.question || !host) return null;
+      const reply = await api.answer({ expectedEpoch: host, terminal: id, launch: state.launch, generation: state.generation, question: state.question.id, answer }).catch(() => null);
+      return reply?.status ?? "refused";
     },
     /** The commands the running agent lists for what follows a slash; null when it gives no list. */
     async commands(id: string, query: string): Promise<readonly AgentCommandItem[] | null> {

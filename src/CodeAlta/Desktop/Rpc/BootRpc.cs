@@ -1084,6 +1084,7 @@ internal sealed record BootClosing(string? Step, int Seconds, bool CanForceExit)
 [JsonSerializable(typeof(TerminalAgentSendRequest))]
 [JsonSerializable(typeof(TerminalAgentSendResponse))]
 [JsonSerializable(typeof(TerminalAgentCommandsRequest))]
+[JsonSerializable(typeof(TerminalAgentAnswerRequest))]
 [JsonSerializable(typeof(TerminalAgentCommandsResponse))]
 [JsonSerializable(typeof(WorktreesRequest))]
 [JsonSerializable(typeof(WorktreesListResponse))]

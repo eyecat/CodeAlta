@@ -170,10 +170,24 @@ internal sealed class TerminalAgentsService
         return commands is null ? new("unavailable", []) : new("ok", [.. commands.Select(static command => new TerminalAgentCommandItem(command.Insert, command.Label, command.Description))]);
     }
 
+    /// <summary>Answers what the agent asks in its Console, with the answer the user chose in Chat.</summary>
+    [NeoRpcMethod("answer")]
+    public async Task<TerminalAgentSendResponse> AnswerAsync(TerminalAgentAnswerRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (Refuse(request.ExpectedEpoch) is { } refused) return new(refused, null);
+        if (!Identifier(request.Terminal) || !Identifier(request.Question) || request.Answer is not { Length: > 0 and <= MaximumQueryUnits } answer) return new("invalid", null);
+        if (_agents!.Find(request.Terminal) is not { } agent) return new("not_found", null);
+        if (!string.Equals(request.Launch, agent.Launch, StringComparison.Ordinal)) return new("refused", "stale");
+        var result = await agent.AnswerAsync(request.Generation, request.Question!, answer).ConfigureAwait(false);
+        return new(result.Status, result.Reason);
+    }
+
     private static TerminalAgentStateItem Describe(TerminalAgent agent, AgentState state)
         => new(agent.Adapter.Id, agent.Adapter.Name, state.Launch, checked((int)state.Generation), state.State, state.Linked, state.Consistent, state.SessionId, state.Model,
             state.ProcessId, state.ProcessStarted.ToString(System.Globalization.CultureInfo.InvariantCulture), state.More, checked((int)state.CommandsRevision),
-            [.. agent.Adapter.Capabilities(state).Select(static capability => new TerminalAgentCapability(capability.Id, capability.State, capability.Reason))]);
+            [.. agent.Adapter.Capabilities(state).Select(static capability => new TerminalAgentCapability(capability.Id, capability.State, capability.Reason))],
+            state.Question is { } question ? new TerminalAgentQuestion(question.Id, question.Kind, question.Title, question.Text, [.. question.Options]) : null);
 
     private string? Refuse(string? expectedEpoch)
         => _agents is null ? "unavailable" : string.Equals(expectedEpoch, _epoch, StringComparison.Ordinal) ? null : "stale_epoch";
@@ -252,8 +266,26 @@ internal sealed record TerminalAgentCapability(string Id, string State, string? 
 /// <param name="More">Whether the record has rows before the oldest one given.</param>
 /// <param name="CommandsRevision">Changes when the agent says its commands changed.</param>
 /// <param name="Capabilities">What the agent gives, each on its own.</param>
+/// <param name="Question">What the agent asks now, when Chat can answer it; null otherwise.</param>
 internal sealed record TerminalAgentStateItem(string Agent, string Name, string Launch, int Generation, string State, bool Linked, bool Consistent, string? SessionId, string? Model,
-    int ProcessId, string ProcessStarted, bool More, int CommandsRevision, TerminalAgentCapability[] Capabilities);
+    int ProcessId, string ProcessStarted, bool More, int CommandsRevision, TerminalAgentCapability[] Capabilities, TerminalAgentQuestion? Question);
+
+/// <summary>Something the agent asks, which Chat can answer.</summary>
+/// <param name="Id">What names the question for its answer.</param>
+/// <param name="Kind"><c>permission</c>: answered <c>allow</c> or <c>deny</c>. <c>choice</c>: answered with one of <paramref name="Options"/>.</param>
+/// <param name="Title">What it is about.</param>
+/// <param name="Text">What is asked.</param>
+/// <param name="Options">The answers of a choice, as the agent words them.</param>
+internal sealed record TerminalAgentQuestion(string Id, string Kind, string Title, string Text, string[] Options);
+
+/// <summary>An answer to what an agent asks.</summary>
+/// <param name="ExpectedEpoch">The host epoch the page read.</param>
+/// <param name="Terminal">The terminal.</param>
+/// <param name="Launch">The start of the program the question was shown for.</param>
+/// <param name="Generation">The conversation the question was shown in.</param>
+/// <param name="Question">The question.</param>
+/// <param name="Answer"><c>allow</c> or <c>deny</c>, or the option of a choice.</param>
+internal sealed record TerminalAgentAnswerRequest(string? ExpectedEpoch, string? Terminal, string? Launch, int Generation, string? Question, string? Answer);
 
 /// <summary>A tool call of a message.</summary>
 /// <param name="Id">The identifier of the call.</param>
@@ -293,7 +325,7 @@ internal sealed record TerminalAgentSendRequest(string? ExpectedEpoch, string? T
 
 /// <summary>What came of a message.</summary>
 /// <param name="Status">
-/// <c>delivered</c> (the agent started on it), <c>queued</c> (the agent keeps it for after what it does now), <c>refused</c>
+/// <c>answered</c> (a question was answered), <c>delivered</c> (the agent started on it), <c>queued</c> (the agent keeps it for after what it does now), <c>refused</c>
 /// (nothing was sent), <c>uncertain</c> (nobody knows: it is not sent again), <c>failed</c>; or <c>unavailable</c>,
 /// <c>stale_epoch</c>, <c>invalid</c>, <c>not_found</c>.
 /// </param>

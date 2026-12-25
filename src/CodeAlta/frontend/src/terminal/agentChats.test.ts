@@ -7,13 +7,14 @@ const row = (key: string, text: string, more: Partial<TerminalAgentRow> = {}): T
   key, role: "assistant", entryId: null, textFrom: 0, text, provisional: false, tools: [], toolName: null, running: false, isError: false, truncated: false, timestamp: null, ...more });
 const state = (generation: number, more: Partial<TerminalAgentStateItem> = {}): TerminalAgentStateItem => ({
   agent: "pi", name: "Pi", launch: "launch-1", generation, state: "idle", linked: true, consistent: true, sessionId: "s", model: null, processId: 7, processStarted: "1", more: false,
-  commandsRevision: 1, capabilities: [{ id: "submit", state: "supported", reason: null }, { id: "commands", state: "supported", reason: null }], ...more });
+  commandsRevision: 1, capabilities: [{ id: "submit", state: "supported", reason: null }, { id: "commands", state: "supported", reason: null }], question: null, ...more });
 
 // A host played by the test: it tells each conversation what the test pushes, and records what it is asked.
 function host() {
   const pushes = new Map<string, (event: TerminalAgentEvent) => void>();
   const sent: { terminal: string; launch: string; generation: number; text: string }[] = [];
   const asked: string[] = [];
+  const answered: string[] = [];
   let answer: () => Promise<{ status: string; reason: string | null }> = async () => ({ status: "delivered", reason: null });
   const api = {
     available: async () => ({ status: "ok", agents: [{ id: "pi", name: "Pi", links: true }] }),
@@ -30,12 +31,13 @@ function host() {
       }
     })(),
     send: async (request: { terminal: string; launch: string; generation: number; text: string }) => { sent.push({ terminal: request.terminal, launch: request.launch, generation: request.generation, text: request.text }); return answer(); },
+    answer: async (request: { launch: string; generation: number; question: string; answer: string }) => { answered.push(`${request.launch}:${request.generation}:${request.question}:${request.answer}`); return { status: "answered", reason: null }; },
     commands: async (request: { query: string; generation: number }) => { asked.push(`${request.generation}:${request.query}`); return { status: "ok", commands: [{ insert: "/skill:zebra", label: "skill:zebra", description: "" }] }; },
   } as unknown as AgentChatApi;
   const chats = createAgentChats(api, { set: () => null, clear: () => {} });
   chats.connect("epoch");
   return {
-    chats, sent, asked,
+    chats, sent, asked, answered,
     answers(next: typeof answer) { answer = next; },
     async tell(id: string, event: TerminalAgentEvent) { pushes.get(id)!(event); await settle(); },
   };
@@ -163,6 +165,18 @@ test("a message is sent once, whatever comes of it", async () => {
   chats.edit("t1", "/settings");
   assert.equal(await chats.send("t1"), "console");
   assert.equal(chats.draft("t1").text, "");
+});
+
+test("an answer names the question the page shows and the conversation it was asked in", async () => {
+  const { chats, answered, tell } = host();
+  const release = chats.observe("t1");
+  await settle();
+  await tell("t1", { reset: true, state: state(2, { state: "asking" }), rows: [] });
+  assert.equal(await chats.answer("t1", "allow"), null, "the agent asks in its Console only: there is nothing to answer here");
+  await tell("t1", { reset: false, state: state(2, { state: "asking", question: { id: "q7", kind: "permission", title: "Bash", text: "ls", options: [] } }), rows: [] });
+  assert.equal(await chats.answer("t1", "allow"), "answered");
+  assert.deepEqual(answered, ["launch-1:2:q7:allow"]);
+  release();
 });
 
 test("the commands are asked of the running agent for the conversation it is in", async () => {

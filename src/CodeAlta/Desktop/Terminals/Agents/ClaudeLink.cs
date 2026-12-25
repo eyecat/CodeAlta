@@ -44,7 +44,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     private readonly ClaudeConversation _conversation = new(static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     private readonly CancellationTokenSource _closing = new();
     private readonly TaskCompletionSource<TerminalAgent> _agent = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly ConcurrentDictionary<string, TaskCompletionSource> _held = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonObject?>> _held = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _hooks = new(MaximumConcurrentHooks);
     private long _sequence, _offset, _question;
     private string? _reading;
@@ -148,7 +148,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         var hook = document.RootElement;
         var asks = hook.ValueKind == JsonValueKind.Object && hook.TryGetProperty("hook_event_name", out var name) && name.ValueKind == JsonValueKind.String && name.GetString() == "PermissionRequest";
         var question = asks ? "q" + Interlocked.Increment(ref _question).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
-        var held = question is null ? null : new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = question is null ? null : new TaskCompletionSource<JsonObject?>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (question is not null) _held[question] = held!;
         lock (_gate)
         {
@@ -165,7 +165,9 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         {
             // Claude Code shows the question in Console meanwhile. The request ends when it was answered there, or
             // after a long while; it is then answered without a decision, which leaves the question to Console.
-            try { await held!.Task.WaitAsync(TimeSpan.FromSeconds(QuestionPatience), cancellationToken).ConfigureAwait(false); }
+            // or when the user answered it in Chat, which the request is then answered with.
+            JsonObject? decision = null;
+            try { decision = await held!.Task.WaitAsync(TimeSpan.FromSeconds(QuestionPatience), cancellationToken).ConfigureAwait(false); }
             catch (Exception exception) when (exception is TimeoutException or OperationCanceledException) { }
             _held.TryRemove(question!, out _);
             lock (_gate)
@@ -174,13 +176,18 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
                 _conversation.Answered(question!, output);
                 CarryOut(output);
             }
+            if (decision is not null)
+            {
+                Answer(context, 200, new JsonObject { ["hookSpecificOutput"] = new JsonObject { ["hookEventName"] = "PermissionRequest", ["decision"] = decision } }.ToJsonString());
+                return;
+            }
         }
         else
         {
             // Whatever comes after a question says it was answered.
             foreach (var (key, waiting) in _held.ToArray())
             {
-                if (IsLater(hook) && _held.TryRemove(key, out _)) waiting.TrySetResult();
+                if (IsLater(hook) && _held.TryRemove(key, out _)) waiting.TrySetResult(null);
             }
         }
         Answer(context, 200);
@@ -376,6 +383,10 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
             try { _offset = _reading is not null && File.Exists(_reading) ? new FileInfo(_reading).Length : 0; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { _offset = 0; }
         }
+        foreach (var (question, decision) in output.Decisions)
+        {
+            if (_held.TryRemove(question, out var waiting)) waiting.TrySetResult(decision);
+        }
         var agent = _agent.Task.IsCompletedSuccessfully ? _agent.Task.Result : null;
         if (agent is null) return;
         if (output.Events.Count > 0)
@@ -398,14 +409,15 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         agent.Result(command, document.RootElement);
     }
 
-    private static void Answer(HttpListenerContext context, int status)
+    private static void Answer(HttpListenerContext context, int status, string body = "{}")
     {
         try
         {
+            var bytes = Encoding.UTF8.GetBytes(body);
             context.Response.StatusCode = status;
             context.Response.ContentType = "application/json";
-            context.Response.ContentLength64 = 2;
-            context.Response.OutputStream.Write("{}"u8);
+            context.Response.ContentLength64 = bytes.Length;
+            context.Response.OutputStream.Write(bytes);
             context.Response.Close();
         }
         catch (Exception exception) when (exception is IOException or HttpListenerException or ObjectDisposedException or InvalidOperationException)
@@ -427,7 +439,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         await _closing.CancelAsync().ConfigureAwait(false);
         try { _listener.Close(); }
         catch (ObjectDisposedException) { }
-        foreach (var waiting in _held.Values) waiting.TrySetResult();
+        foreach (var waiting in _held.Values) waiting.TrySetResult(null);
         if (_settings is null) return;
         try { File.Delete(_settings); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }

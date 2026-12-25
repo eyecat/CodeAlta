@@ -35,6 +35,9 @@ public sealed class ClaudeConversationTests
         public ClaudeOutput Send(string text, string id = "c1", long epoch = 1, bool pastes = true)
             => Read(new JsonObject { ["id"] = id, ["type"] = "send", ["epoch"] = epoch, ["text"] = text }.ToJsonString(), (element, output) => _conversation.Begin(element, pastes, Commands, output));
 
+        public ClaudeOutput Answer(string question, string answer, string id = "a1", long epoch = 1)
+            => Read(new JsonObject { ["id"] = id, ["type"] = "answer", ["epoch"] = epoch, ["question"] = question, ["answer"] = answer }.ToJsonString(), (element, output) => _conversation.Begin(element, true, Commands, output));
+
         public ClaudeOutput Tick()
         {
             var output = new ClaudeOutput();
@@ -192,6 +195,52 @@ public sealed class ClaudeConversationTests
         reader.Hook("PermissionRequest", "\"tool_name\":\"Bash\"", question: "q2");
         Assert.IsFalse(reader.Answered("q2").Events.Single()["asking"]!.GetValue<bool>());
         Assert.AreEqual(1, reader.Send("Hello").Typed.Count);
+    }
+
+    [TestMethod]
+    public void AQuestionOneAnswerSettlesCanBeAnsweredFromChatWithTheDecisionItsHookIsGiven()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        var asked = reader.Hook("PermissionRequest", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -r build\",\"description\":\"clean\"}", question: "q1");
+        var shown = asked.Events.Single()["question"]!;
+        Assert.AreEqual(("q1", "permission", "Bash", "rm -r build"), (shown["id"]!.GetValue<string>(), shown["kind"]!.GetValue<string>(), shown["title"]!.GetValue<string>(), shown["text"]!.GetValue<string>()));
+        // A second tool asks meanwhile: Console shows the first one first, and so does Chat.
+        var second = reader.Hook("PermissionRequest", "\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/work/a.txt\"}", question: "q2");
+        Assert.AreEqual("q1", second.Events.Single()["question"]!["id"]!.GetValue<string>());
+        Assert.AreEqual("not_asked", Reason(reader.Answer("q2", "allow")), "only the question that is shown");
+        Assert.AreEqual("invalid", Reason(reader.Answer("q1", "maybe", id: "a2")));
+
+        var denied = reader.Answer("q1", "deny", id: "a3");
+        Assert.AreEqual("answered", Status(denied));
+        Assert.AreEqual("q1", denied.Decisions.Single().Question);
+        Assert.AreEqual("deny", denied.Decisions.Single().Decision["behavior"]!.GetValue<string>());
+        Assert.AreEqual("q2", denied.Events.Single()["question"]!["id"]!.GetValue<string>(), "the next question is shown");
+        Assert.AreEqual("not_asked", Reason(reader.Answer("q1", "allow", id: "a4")), "nothing is answered twice");
+        var allowed = reader.Answer("q2", "allow", id: "a5");
+        Assert.AreEqual("allow", allowed.Decisions.Single().Decision["behavior"]!.GetValue<string>());
+        Assert.IsNull(allowed.Decisions.Single().Decision["updatedInput"]);
+        Assert.IsFalse(allowed.Events.Single()["asking"]!.GetValue<bool>());
+
+        // One question with one choice: the answer is the option, given back with what was asked.
+        const string questions = "\"questions\":[{\"question\":\"Which color?\",\"header\":\"Color\",\"multiSelect\":false,\"options\":[{\"label\":\"Red\",\"description\":\"warm\"},{\"label\":\"Blue\",\"description\":\"cool\"}]}]";
+        var choice = reader.Hook("PermissionRequest", "\"tool_name\":\"AskUserQuestion\",\"tool_input\":{" + questions + "}", question: "q3").Events.Single()["question"]!;
+        Assert.AreEqual(("choice", "Color", "Which color?"), (choice["kind"]!.GetValue<string>(), choice["title"]!.GetValue<string>(), choice["text"]!.GetValue<string>()));
+        CollectionAssert.AreEqual(new[] { "Red", "Blue" }, choice["options"]!.AsArray().Select(static option => option!.GetValue<string>()).ToArray());
+        var chosen = reader.Answer("q3", "Blue", id: "a6").Decisions.Single().Decision;
+        Assert.AreEqual("allow", chosen["behavior"]!.GetValue<string>());
+        Assert.AreEqual("Blue", chosen["updatedInput"]!["answers"]!["Which color?"]!.GetValue<string>());
+        Assert.AreEqual("Which color?", chosen["updatedInput"]!["questions"]![0]!["question"]!.GetValue<string>());
+
+        // Several questions at once, several answers to one, or a plan to approve: answered in Console only.
+        foreach (var input in new[] { "\"tool_name\":\"AskUserQuestion\",\"tool_input\":{" + questions.Replace("\"multiSelect\":false", "\"multiSelect\":true") + "}", "\"tool_name\":\"ExitPlanMode\",\"tool_input\":{\"plan\":\"p\"}" })
+        {
+            var console = reader.Hook("PermissionRequest", input, question: "q9").Events.Single();
+            Assert.IsTrue(console["asking"]!.GetValue<bool>());
+            Assert.IsNull(console["question"]);
+            Assert.AreEqual("not_asked", Reason(reader.Answer("q9", "allow", id: "a9")));
+            reader.Answered("q9");
+        }
     }
 
     [TestMethod]
