@@ -430,7 +430,8 @@ terminal with Console only.
 - Open from the review: a first request whose answer is lost leaves that launch without Chat until Pi restarts (the
   token is spent); on Windows `pi` resolves to a script, so the process the terminal starts may not be the one that
   reports (not tried); the process a first request names is what the program says of itself.
-- [x] Independent review of the Claude Code and Antigravity adapters (2026-12-25, 19 findings, all addressed). What
+- [x] Independent review of the Claude Code and Antigravity adapters (2026-12-25, 19 findings). A second review
+  of their fixes found 6 corrected and 13 in part; see the next item. What
   gets typed or approved: `AgentEditor` and `TypedMessage` replace the search for the text on the screen, and the
   paste and Enter are each written under the lock of the terminal while the editor, the conversation, its questions
   and what the user typed are as expected; a question has a name of its own, is answered once, is over only with its
@@ -441,6 +442,16 @@ terminal with Console only.
   (`-q`, no proxy). Claude Code's own HTTP hooks were run with a proxy configured and do not use it.
 - Open from that review: Windows is untried (the hooks that are `curl` commands, the `title` command, which writes its
   file in place there). The editor is read from the screens of the versions named above: a version that draws it
-  differently is refused by Chat with "shows something else in Console", and nothing is typed. A stream of Antigravity
-  that stops while its server still answers is not noticed. Claude Code confirms no message while it compacts: one
+  differently is refused by Chat with "shows something else in Console", and nothing is typed. An open stream of
+  Antigravity that says nothing while its server still answers cannot be told from one with nothing to say. Claude Code confirms no message while it compacts: one
   sent then arrives after it, and Chat says that it is not known whether it arrived.
+- [x] Second review, of those fixes (2026-12-25, 21 findings). Decided by the user: Enter is pressed only when the
+  prompt shows exactly the message, else it stays in Console unsent and Chat says so. Typing: exact comparison,
+  checked again by the writer; "queued" only from the program's own list. Stale targets: a stream, log or state that
+  is lost closes the conversation; Codex takes nothing during a thread switch; an old session of Claude Code is
+  believed again only when something confirms it. Answers: given once per question across streams, with the outcome
+  from the step or the tool, kept on the page after the card is gone. Files: a rewrite is found by a hash of what was
+  read, an oversized line is skipped to its end, a blocked file holds up nothing else. Ends: starts in progress,
+  hooks and streams are waited for, and the folder of a launch is deleted after its program ended.
+- Open from it: a program can change its screen between the last look and the key, which the host cannot exclude; file
+  sharing on Windows is untried.

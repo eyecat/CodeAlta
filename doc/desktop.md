@@ -398,7 +398,8 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   A message from the page names the conversation it was written for (launch and generation) and is checked by the
   host and again by the agent where it is delivered; a conversation that changed refuses it. What an agent can do
   is stated per capability by its adapter (`TerminalAgentAdapter`), and the page offers only what is supported: an
-  agent with no adapter, or started from a shell prompt, has its Console only.
+  agent with no adapter, or started from a shell prompt, has its Console only. When the application exits, starts in
+  progress are waited for, terminals end first, and the folder of a launch is deleted once its program has ended.
   Codex has nothing that reports from inside its interface. The host runs its app-server for the launch
   (`codex app-server` on its standard streams, a child of the host that ends with the terminal) and gives the
   interface a loopback address to connect to (`CodexRelay`): one connection, for the token of the launch, and no
@@ -410,7 +411,8 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   shows (a frame that is not one JSON object, more pending requests or questions than are kept, a request that uses
   an identifier of the host), it retires the conversation and stops Chat, and goes on passing the messages: the
   Console is not affected. A message from Chat is sent once; an answer that does not say it was taken or refused is
-  reported as uncertain.
+  reported as uncertain. While the interface waits for another thread to open, Chat sends nothing; answers that come
+  in another order than the requests end Chat, since the thread shown is then not known.
   Claude Code has nothing that reports from inside its interface either, and no server to stand in front of. The
   host listens to what Claude Code documents (`ClaudeLink`): hooks given for the launch with `--settings`, posted to
   a loopback address of that launch with a credential that is only in files of the launch (in a folder only the
@@ -421,7 +423,8 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   the oldest one when there is none. A transcript that no longer holds what was read of it opens the conversation
   again as another one. A message is delivered when the `UserPromptSubmit` hook says so. The hook of a permission
   request is held while Console shows the same question, until its own call ends, its turn ends or Console shows the
-  editor again; an answer chosen in Chat is what the hook is answered with. The list after a slash is read from the command and skill files
+  editor again; an answer chosen in Chat is what the hook is answered with, and counts as given only once the tool or
+  the transcript says so. A transcript that does not answer holds up neither a hook nor the end of the link. The list after a slash is read from the command and skill files
   of the folder and of the user (`ClaudeCommands`); no second Claude Code is started to list more.
   Antigravity CLI runs a server in the process of its interface. It is not documented, so the host uses it only with
   the versions it was run with (`AntigravityLink.ServerVersions`) and reads every other version from what the program
@@ -433,19 +436,26 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   gives its steps (`AntigravityConversation`: a step that is done is the record, one that is generated is a message
   being written, one that waits is a question), the commands and skills are asked of it, and a question is answered
   with a body built only from what the step said, since the server reads a body it does not expect as a refusal.
-  Each question has a name of its own and is answered once. Without the server (another version, one that does not
-  start, does not answer a pulse beside the stream, or sends an update too large to read), the state file says which
+  Each question has a name of its own and is answered once, also after the stream starts again, and what its step then
+  says is the outcome. A stream that ends closes the conversation until another one tells it again; its answer, its
+  first update and the rest of an update that began each have a deadline, while an open stream may stay silent.
+  Without the server (another version, one that does not start, does not answer a pulse beside the stream, sends an
+  update too large to read, or shows another conversation than the state file says), the state file says which
   conversation is shown and whether the agent works or waits, and the transcript the program writes is the record:
   no text while it is written, no command list, and questions are answered in Console; a screen without the editor
-  counts as a question, since the state tells of tool confirmations only. A conversation that was compacted is
+  counts as a question, since the state tells of tool confirmations only. A state that cannot be read for a few looks
+  closes the conversation. A conversation that was compacted is
   another one for a draft.
   Both agents take a message of Chat by a paste in the terminal and the Enter key (`TypedMessage`), so that it runs
   with the model and the mode the interface shows. `AgentEditor` reads their editor from the screen: the rows between
   two rules, with the mark of the prompt and the cursor in them. The paste is written only in an empty editor, which
-  a shell mode, a menu or a question is not; Enter only when the editor holds the message and nothing else, nobody
-  typed since, and the conversation and its questions are the same. The look and the write are one step under the
-  lock of the terminal (`DesktopTerminal.WriteWhen`). After the paste, whatever is not certain is reported as
-  uncertain. A command of the interface is only pasted, and the user goes on in Console. A question is offered in Chat only when it can be shown whole.
+  a shell mode, a menu or a question is not; Enter only when the editor shows exactly the message, spaces included,
+  nobody typed since, and the conversation and its questions are the same. A message the editor shows as a mark
+  (`[Pasted text]`) or only in part is left there without Enter, and Chat says so. All of it is checked again by the
+  task that writes to the program, right before it writes (`DesktopTerminal.WriteWhen`); the program can still change
+  its screen between that look and the key, which no host can exclude. After the paste, whatever is not certain is
+  reported as uncertain, and a message counts as queued only when the program lists it. A command of the interface is
+  only pasted, and the user goes on in Console once Console shows it. A question is offered in Chat only when it can be shown whole.
 
 ## The MCP server and the UI tools
 
