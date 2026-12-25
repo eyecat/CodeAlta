@@ -41,6 +41,8 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
     private readonly ConcurrentDictionary<string, TerminalAgent> _byTerminal = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, TerminalAgent> _byLaunch = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ITerminalAgentRelay> _relays = new(StringComparer.Ordinal);
+    // The starts that go on: an application that exits waits for them, and so knows everything they made.
+    private readonly List<Task> _starting = [];
     private readonly CancellationTokenSource _closing = new();
     private readonly SemaphoreSlim _requests = new(MaximumConcurrentRequests);
     private HttpListener? _listener;
@@ -112,6 +114,22 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(agentId);
         ArgumentNullException.ThrowIfNull(request);
+        var starting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate)
+        {
+            if (_exiting) return ("exiting", null);
+            _starting.Add(starting.Task);
+        }
+        try { return StartKnown(agentId, request); }
+        finally
+        {
+            lock (_gate) _starting.Remove(starting.Task);
+            starting.SetResult();
+        }
+    }
+
+    private (string Status, DesktopTerminal? Terminal) StartKnown(string agentId, TerminalRequest request)
+    {
         if (_adapters.FirstOrDefault(candidate => candidate.Id == agentId) is not { } adapter) return ("unknown_agent", null);
         if (adapter.Executables.Select(_find).FirstOrDefault(static path => path is not null) is not { } executable) return ("not_installed", null);
         var launch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
@@ -128,15 +146,8 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
                 var secret = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
                 // An agent the host carries the link of has its own address; the others report to the endpoint of the host.
                 relay = adapter.Relay(new AgentLaunch(executable, request.Folder, launch, null, secret, _resources));
-                if (relay is not null)
-                {
-                    // Kept from here to the end of what it runs: an application that exits waits for it.
-                    lock (_gate)
-                    {
-                        if (_exiting) return ("exiting", null);
-                        _relays[launch] = relay;
-                    }
-                }
+                // Kept from here to the end of what it runs: an application that exits waits for it.
+                if (relay is not null) _relays[launch] = relay;
                 url = relay is not null ? relay.Url : Listen();
                 if (url is not null) token = secret;
             }
@@ -183,7 +194,11 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
     // The relay stays known until what it ran has ended, so that an exit that comes meanwhile waits for it too.
     private async Task RetireAsync(string launch, ITerminalAgentRelay relay)
     {
-        try { await relay.DisposeAsync().ConfigureAwait(false); }
+        try
+        {
+            await relay.DisposeAsync().ConfigureAwait(false);
+            await TerminalAgentAdapter.DiscardAsync(relay.Folder).ConfigureAwait(false);
+        }
         finally { _relays.TryRemove(new KeyValuePair<string, ITerminalAgentRelay>(launch, relay)); }
     }
 
@@ -200,12 +215,19 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
         _byLaunch.TryRemove(new KeyValuePair<string, TerminalAgent>(agent.Launch, agent));
     }
 
-    /// <summary>Stops listening to the agents, when the application exits. The terminals end their programs.</summary>
+    /// <summary>
+    /// Stops listening to the agents, when the application exits. The terminals ended their programs before, so the
+    /// files made for them can go too.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
         HttpListener? listener;
         Task? serving;
-        lock (_gate) (listener, serving, _listener, _exiting) = (_listener, _serving, null, true);
+        Task[] starting;
+        lock (_gate) (_exiting, starting) = (true, [.. _starting]);
+        // None is begun from here on, and those that go on say what they made.
+        await Task.WhenAll(starting).ConfigureAwait(false);
+        lock (_gate) (listener, serving, _listener) = (_listener, _serving, null);
         await _closing.CancelAsync().ConfigureAwait(false);
         try { listener?.Close(); }
         catch (ObjectDisposedException) { }

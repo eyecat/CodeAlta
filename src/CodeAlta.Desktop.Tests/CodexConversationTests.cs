@@ -181,9 +181,86 @@ public sealed class CodexConversationTests
         // An answer that comes after the host stopped waiting changes nothing and sends nothing.
         var slow = reader.Command("{\"id\":\"k5\",\"type\":\"send\",\"epoch\":1,\"text\":\"slow\"}").Requests.Single();
         reader.Now += CodexConversation.OwnPatience + 1;
-        reader.Command("{\"id\":\"k6\",\"type\":\"commands\",\"epoch\":1,\"query\":\"\"}");
         var late = reader.Server("{\"id\":" + slow["id"]!.ToJsonString() + ",\"error\":{\"code\":-32600,\"message\":\"no active turn\"}}", forwarded: false);
         Assert.AreEqual((0, 0, 0), (late.Requests.Count, late.Results.Count, late.Events.Count));
+        var inTime = reader.Command("{\"id\":\"k6\",\"type\":\"send\",\"epoch\":1,\"text\":\"slow\"}").Requests.Single();
+        reader.Now += CodexConversation.OwnPatience;
+        Assert.AreEqual(1, reader.Server("{\"id\":" + inTime["id"]!.ToJsonString() + ",\"result\":{\"turnId\":\"u1\"}}", forwarded: false).Results.Count);
+    }
+
+    [TestMethod]
+    public void NothingIsSentWhileTheInterfaceAsksForAnotherThread()
+    {
+        static string Reason(CodexOutput output) => output.Results.Single().Result["reason"]!.GetValue<string>();
+        const string resume = "\"method\":\"thread/resume\",\"params\":{\"threadId\":";
+        var reader = new Reader();
+        reader.Start("t1");
+        CodexOutput Send() => reader.Command("{\"id\":\"k\",\"type\":\"send\",\"epoch\":1,\"text\":\"hello\"}");
+        reader.Interface("{\"id\":2," + resume + "\"t2\"}}");
+        var held = Send();
+        Assert.AreEqual((0, "changing"), (held.Requests.Count, Reason(held)));
+        // It could not be resumed: the thread before is still the one that is shown.
+        Assert.AreEqual(0, reader.Server("{\"id\":2,\"error\":{\"code\":-32600,\"message\":\"no such thread\"}}").Events.Count);
+        Assert.AreEqual(1, Send().Requests.Count);
+        // It leaves the thread that is shown, and one that is not.
+        reader.Interface("{\"id\":3,\"method\":\"thread/unsubscribe\",\"params\":{\"threadId\":\"t9\"}}");
+        Assert.AreEqual(1, Send().Requests.Count);
+        reader.Interface("{\"id\":4,\"method\":\"thread/unsubscribe\",\"params\":{\"threadId\":\"t1\"}}");
+        Assert.AreEqual("changing", Reason(Send()));
+        reader.Server("{\"id\":4,\"error\":{\"code\":-32600,\"message\":\"no\"}}");
+        // A thread the interface opens for itself changes nothing, once it is known to be one.
+        reader.Interface("{\"id\":5,\"method\":\"thread/start\",\"params\":{\"ephemeral\":true}}");
+        Assert.AreEqual(1, Send().Requests.Count);
+        reader.Start("aux", id: 6, ephemeral: true);
+        Assert.AreEqual(1, Send().Requests.Count);
+
+        // Two answers in the other order than they were asked for: which thread is shown is not known.
+        reader.Interface("{\"id\":7," + resume + "\"t2\"}}");
+        reader.Interface("{\"id\":8," + resume + "\"t3\"}}");
+        Assert.AreEqual("t3", reader.Server("{\"id\":8,\"result\":{\"thread\":{\"id\":\"t3\"}}}").Events.Last()["sessionId"]!.GetValue<string>());
+        CollectionAssert.AreEqual(new[] { "closing" }, Types(reader.Server("{\"id\":7,\"result\":{\"thread\":{\"id\":\"t2\"}}}")));
+        Assert.AreEqual("stale", Reason(reader.Command("{\"id\":\"k\",\"type\":\"send\",\"epoch\":2,\"text\":\"hello\"}")));
+        CollectionAssert.AreEqual(new[] { "open" }, Types(reader.Start("t2", "thread/resume", id: 9)));
+    }
+
+    [TestMethod]
+    [DataRow("null")]
+    [DataRow("[]")]
+    [DataRow("{\"thread\":1}")]
+    public void AnAnswerThatDoesNotSayWhichThreadIsShownOnlyEndsChat(string result)
+    {
+        var reader = new Reader();
+        reader.Start("t1");
+        reader.Interface("{\"id\":2,\"method\":\"thread/resume\",\"params\":{\"threadId\":\"t2\"}}");
+        CollectionAssert.AreEqual(new[] { "closing" }, Types(reader.Server("{\"id\":2,\"result\":" + result + "}")));
+        Assert.AreEqual("unavailable", reader.Command("{\"id\":\"k\",\"type\":\"send\",\"epoch\":1,\"text\":\"hello\"}").Results.Single().Result["reason"]!.GetValue<string>());
+        // Console goes on: what it asks and what it is answered are passed on.
+        reader.Interface("{\"id\":3,\"method\":\"thread/list\",\"params\":{}}");
+        reader.Server("{\"id\":3,\"result\":{}}");
+        reader.Server("{\"method\":\"turn/started\",\"params\":7}");
+    }
+
+    [TestMethod]
+    public void AThreadThatIsReadAgainHasItsRecordAndNothingOfTheTurnBefore()
+    {
+        var reader = new Reader();
+        reader.Start("t1");
+        reader.Server("{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t1\",\"turn\":{\"id\":\"old\"}}}");
+        var live = reader.Server("{\"method\":\"item/started\",\"params\":{\"threadId\":\"t1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"i1\",\"text\":\"half\"}}}").Events[0]["live"]!.GetValue<long>();
+        reader.Interface("{\"id\":2,\"method\":\"thread/resume\",\"params\":{\"threadId\":\"t1\",\"excludeTurns\":true}}");
+        var again = reader.Server("{\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\",\"status\":{\"type\":\"active\"}}}}");
+        Assert.AreEqual(live, again.Events.Single(static item => item["type"]!.GetValue<string>() == "message_discard")["live"]!.GetValue<long>());
+        // Which turn runs is not said: nothing joins it until something says so.
+        CodexOutput Send() => reader.Command("{\"id\":\"k\",\"type\":\"send\",\"epoch\":1,\"text\":\"hello\"}");
+        Assert.AreEqual("working", Send().Results.Single().Result["reason"]!.GetValue<string>());
+        reader.Server("{\"method\":\"item/started\",\"params\":{\"threadId\":\"t1\",\"turnId\":\"new\",\"item\":{\"type\":\"agentMessage\",\"id\":\"i2\",\"text\":\"\"}}}");
+        Assert.AreEqual("new", Send().Requests.Single()["params"]!["expectedTurnId"]!.GetValue<string>());
+
+        // One that was started without a record has one once it is resumed.
+        var started = new Reader();
+        started.Start("t1");
+        started.Start("t1", "thread/resume", id: 2);
+        Assert.AreEqual("thread/turns/list", started.Command("{\"id\":\"b\",\"type\":\"branch\",\"epoch\":1,\"count\":10}").Requests.Single()["method"]!.GetValue<string>());
     }
 
     [TestMethod]
@@ -277,8 +354,11 @@ public sealed class CodexConversationTests
         var taken = reserved.Interface("{\"id\":\"host-77\",\"method\":\"thread/list\",\"params\":{}}");
         CollectionAssert.AreEqual(new[] { "closing" }, Types(taken));
         Assert.AreEqual("stale", Reason(taken), "What waited is answered.");
-        // The answers to the identifiers of the host are still kept from the interface.
+        // The answers to the identifiers of the host are still kept from the interface, once; those to its own reach it.
+        reserved.Server("{\"id\":\"host-77\",\"result\":{}}");
         reserved.Server("{\"id\":" + own["id"]!.ToJsonString() + ",\"result\":{\"turn\":{\"id\":\"u1\"}}}", forwarded: false);
+        reserved.Interface("{\"id\":78,\"method\":\"thread/list\",\"params\":{}}");
+        reserved.Server("{\"id\":78,\"result\":{}}");
         var batch = new Reader();
         batch.Start("t1");
         CollectionAssert.AreEqual(new[] { "closing" }, Types(batch.Interface("[{\"id\":1,\"method\":\"thread/resume\",\"params\":{\"threadId\":\"t2\"}}]")));
@@ -363,5 +443,14 @@ public sealed class CodexConversationTests
         var result = done.Results.Single().Result;
         CollectionAssert.AreEqual(new[] { "three", "four", "five" }, result["entries"]!.AsArray().Select(static entry => entry!["text"]!.GetValue<string>()).ToArray());
         Assert.IsTrue(result["more"]!.GetValue<bool>());
+
+        // Every page is waited for from the time the record was asked for.
+        var slow = reader.Command("{\"id\":\"k2\",\"type\":\"branch\",\"epoch\":1,\"count\":3}").Requests.Single();
+        reader.Now += CodexConversation.OwnPatience - 1;
+        string Page(JsonObject asked) => "{\"id\":" + asked["id"]!.ToJsonString() + ",\"result\":{\"nextCursor\":\"c1\",\"data\":[]}}";
+        var paged = reader.Server(Page(slow), forwarded: false).Requests.Single();
+        reader.Now += 2;
+        var expired = reader.Server(Page(paged), forwarded: false);
+        Assert.AreEqual((0, 0), (expired.Requests.Count, expired.Results.Count));
     }
 }

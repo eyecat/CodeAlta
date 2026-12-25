@@ -30,12 +30,13 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     internal static readonly TimeSpan ReadPace = TimeSpan.FromMilliseconds(300);
     /// <summary>How long a hook waits for the transcript to be read before it, when its file does not answer.</summary>
     internal static readonly TimeSpan CatchUpPatience = TimeSpan.FromSeconds(1);
+    /// <summary>How long the files that list the commands are read at most before there are none.</summary>
+    internal static readonly TimeSpan ListPatience = TimeSpan.FromSeconds(3);
     /// <summary>How long the end of a link waits for what it still does.</summary>
     internal static readonly TimeSpan EndPatience = TimeSpan.FromSeconds(3);
-    /// <summary>How many looks in a row must find the editor of Claude Code before a question is taken for answered there.</summary>
-    internal const int LooksWithoutQuestion = 10;
-    /// <summary>The mark of the prompt of Claude Code. The one of its shell mode is another.</summary>
-    internal const char Mark = '❯';
+    /// <summary>The prompt of Claude Code. The one of its shell mode has another mark. It shows a hint after a message was queued, and before the first one.</summary>
+    internal static readonly AgentPrompt Prompt = new('❯', static text => text.StartsWith("Press up to edit queued messages", StringComparison.Ordinal)
+        || (text.StartsWith("Try \"", StringComparison.Ordinal) && text.EndsWith('"')));
     /// <summary>What the hooks post to.</summary>
     internal const string HookPath = "/hook";
     /// <summary>How long a hook that asks permission is held at most, in seconds; Claude Code is given the same time.</summary>
@@ -50,18 +51,24 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     private readonly ClaudeConversation _conversation = new(static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     private readonly CancellationTokenSource _closing = new();
     private readonly TaskCompletionSource<TerminalAgent> _agent = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly ConcurrentDictionary<string, TaskCompletionSource<(JsonObject Decision, string Command)?>> _held = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonObject?>> _held = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _hooks = new(MaximumConcurrentHooks);
+    // The hooks that are served: the end of the link waits for them.
+    private readonly List<Task> _serving = [];
     // Files are read by one at a time, never under the lock of the conversation: a file that does not answer holds up
     // what reads files, and nothing else.
     private readonly SemaphoreSlim _files = new(1);
     private AppendedFile? _file;
     private long _fileEpoch = -1, _unread = -1;
     private (string Folder, long At, IReadOnlyList<ClaudeCommand> Commands)? _listed;
+    private Task<IReadOnlyList<ClaudeCommand>>? _listing;
     private readonly Task[] _workers;
-    private Task _typing = Task.CompletedTask;
+    private Task _typing = Task.CompletedTask, _reading = Task.CompletedTask;
     private long _sequence, _question;
     private Task? _cleanup;
+
+    /// <summary>What a test does where a file is about to be read, in the place of a file that does not answer.</summary>
+    internal Action? Reading { get; set; }
 
     private ClaudeLink(HttpListener listener, string url, string token, string folder, string? @private)
     {
@@ -72,10 +79,13 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     /// <inheritdoc />
     public string Url { get; }
 
+    /// <inheritdoc />
+    public string? Folder => _private;
+
     /// <summary>Opens the address the hooks of one launch post to.</summary>
     /// <param name="folder">The folder the agent starts in.</param>
     /// <param name="token">What every hook names itself with.</param>
-    /// <param name="private">The folder of the launch, deleted when the link ends; or null.</param>
+    /// <param name="private">The folder of the launch, or null.</param>
     /// <returns>The link, or null when no address could be opened.</returns>
     internal static ClaudeLink? Start(string folder, string token, string? @private)
     {
@@ -119,7 +129,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
                 Answer(context, 503);
                 continue;
             }
-            _ = Task.Run(async () =>
+            var serving = Task.Run(async () =>
             {
                 try { await HandleAsync(context, cancellationToken).ConfigureAwait(false); }
                 catch (Exception)
@@ -130,6 +140,11 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
                 }
                 finally { _hooks.Release(); }
             }, CancellationToken.None);
+            lock (_gate)
+            {
+                _serving.RemoveAll(static served => served.IsCompleted);
+                _serving.Add(serving);
+            }
         }
     }
 
@@ -159,9 +174,9 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         var hook = document.RootElement;
         var asks = hook.ValueKind == JsonValueKind.Object && hook.TryGetProperty("hook_event_name", out var name) && name.ValueKind == JsonValueKind.String && name.GetString() == "PermissionRequest";
         var question = asks ? "q" + Interlocked.Increment(ref _question).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
-        var held = question is null ? null : new TaskCompletionSource<(JsonObject Decision, string Command)?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = question is null ? null : new TaskCompletionSource<JsonObject?>(TaskCreationOptions.RunContinuationsAsynchronously);
         // The program can be faster than what starts it: what it says first waits for the agent it is said of.
-        var agent = await _agent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _agent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         // What Claude Code recorded before it posted the hook comes first: the message of the user before the
         // answer the hook shows, a result before what follows it.
         await CatchUpAsync(CatchUpPatience, cancellationToken).ConfigureAwait(false);
@@ -180,7 +195,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         // Claude Code shows the question in Console meanwhile. The request ends when it is known to be answered there,
         // or after a long while: it is then answered without a decision, which leaves the question to Console. It is
         // answered with a decision when the user took it in Chat.
-        (JsonObject Decision, string Command)? decided = null;
+        JsonObject? decided = null;
         try { decided = await held!.Task.WaitAsync(TimeSpan.FromSeconds(QuestionPatience), cancellationToken).ConfigureAwait(false); }
         catch (Exception exception) when (exception is TimeoutException or OperationCanceledException) { }
         // One that came at the last moment is not lost.
@@ -191,8 +206,10 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
             Answer(context, 200);
             return;
         }
-        var given = Answer(context, 200, new JsonObject { ["hookSpecificOutput"] = new JsonObject { ["hookEventName"] = "PermissionRequest", ["decision"] = chosen.Decision } }.ToJsonString());
-        Result(agent, chosen.Command, given ? new JsonObject { ["status"] = "answered" } : new JsonObject { ["status"] = "uncertain", ["reason"] = "not_taken" });
+        // Said first: what Claude Code does with it can be told before this goes on.
+        Carry(output => _conversation.Given(question!, true, output));
+        if (!Answer(context, 200, new JsonObject { ["hookSpecificOutput"] = new JsonObject { ["hookEventName"] = "PermissionRequest", ["decision"] = chosen } }.ToJsonString()))
+            Carry(output => _conversation.Given(question!, false, output));
     }
 
     // What Chat asks: taken from the agent as the program of another agent takes it, and answered the same way.
@@ -223,13 +240,18 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         if (type == "branch")
         {
             var count = command.TryGetProperty("count", out var asked) && asked.ValueKind == JsonValueKind.Number && asked.TryGetInt32(out var number) ? Math.Clamp(number, 1, TerminalAgent.MaximumRows) : TerminalAgent.MaximumLoadedRows;
-            await _files.WaitAsync(cancellationToken).ConfigureAwait(false);
-            try { Record(agent, id, count); }
-            finally { _files.Release(); }
+            // The answer is given whenever the file is read: what else is asked does not wait for it.
+            _ = ReadAsync(() => Record(agent, id, count), Timeout.InfiniteTimeSpan, cancellationToken);
+            return;
+        }
+        // A question that is no longer in Console was answered there: what is chosen here would decide nothing.
+        if (type == "answer" && agent.Editor(Prompt.Mark) is not null)
+        {
+            Result(agent, id, new JsonObject { ["status"] = "refused", ["reason"] = "not_asked" });
             return;
         }
         // Only what names a command is looked up.
-        IReadOnlyList<ClaudeCommand> listed = type == "commands" || (type == "send" && ClaudeConversation.CommandOf(Text(command, "text") ?? string.Empty) is not null) ? Commands() : [];
+        IReadOnlyList<ClaudeCommand> listed = type == "commands" || (type == "send" && ClaudeConversation.CommandOf(Text(command, "text") ?? string.Empty) is not null) ? await CommandsAsync(cancellationToken).ConfigureAwait(false) : [];
         if (type == "commands")
         {
             var query = Text(command, "query") ?? string.Empty;
@@ -243,13 +265,20 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
             _typing = TypeAsync(agent, message, cancellationToken);
     }
 
-    // What the files list, read again when it is older than what someone types in a moment.
-    private IReadOnlyList<ClaudeCommand> Commands()
+    // What the files list, read again when it is older than what someone types in a moment. Folders that do not answer list nothing.
+    private async Task<IReadOnlyList<ClaudeCommand>> CommandsAsync(CancellationToken cancellationToken)
     {
         string folder;
         lock (_gate) folder = _conversation.Folder ?? _folder;
-        if (_listed is not { } known || known.Folder != folder || Environment.TickCount64 - known.At > 2_000) _listed = known = (folder, Environment.TickCount64, ClaudeCommands.Read(folder, MaximumCommands));
-        return known.Commands;
+        if (_listed is { } known && known.Folder == folder && Environment.TickCount64 - known.At <= 2_000) return known.Commands;
+        if (_listing is null || _listing.IsCompleted) _listing = Task.Run(() => ClaudeCommands.Read(folder, MaximumCommands), CancellationToken.None);
+        try
+        {
+            var commands = await _listing.WaitAsync(ListPatience, cancellationToken).ConfigureAwait(false);
+            _listed = (folder, Environment.TickCount64, commands);
+            return commands;
+        }
+        catch (TimeoutException) { return []; }
     }
 
     private async Task TypeAsync(TerminalAgent agent, TypedMessage message, CancellationToken cancellationToken)
@@ -264,7 +293,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
             }
         }
         // After Enter, Claude Code says itself that it took the message.
-        try { await TypedMessage.TypeAsync(message, agent, Mark, Holding, (status, reason) => Carry(output => _conversation.End(status, reason, output)), _conversation.Entered, static () => { }, cancellationToken).ConfigureAwait(false); }
+        try { await TypedMessage.TypeAsync(message, agent, Prompt, Holding, (status, reason) => Carry(output => _conversation.End(status, reason, output)), _conversation.Entered, null, static () => { }, cancellationToken).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
     }
 
@@ -275,31 +304,49 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         try
         {
             var agent = await _agent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-            var looks = 0;
             using var timer = new PeriodicTimer(ReadPace);
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                // A question that was turned down in Console can end without a hook. Its place then shows the editor again.
-                bool asking;
-                lock (_gate) asking = _conversation.Asking;
-                looks = asking && agent.Editor(Mark) is not null ? looks + 1 : 0;
                 Carry(output =>
                 {
                     _conversation.Tick(output);
-                    if (looks < LooksWithoutQuestion) return;
-                    _conversation.Unasked(output);
-                    looks = 0;
+                    if (_conversation.Asking) _conversation.Looked(agent.Editor(Prompt.Mark) is not null, output);
                 });
-                await CatchUpAsync(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+                await CatchUpAsync(CatchUpPatience, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException) { }
     }
 
-    // Reads what the transcript has that was not read, unless another reader does not end in time.
-    private async Task CatchUpAsync(TimeSpan patience, CancellationToken cancellationToken)
+    // Reads what the transcript has that was not read. A file that does not answer holds up whoever reads files after it
+    // for no longer than this, and nobody who does not.
+    private Task CatchUpAsync(TimeSpan patience, CancellationToken cancellationToken) => ReadAsync(CatchUp, patience, cancellationToken);
+
+    // Files are read by one at a time, in a task of its own: whoever asked waits for it as long as it says, not longer.
+    private async Task ReadAsync(Action read, TimeSpan patience, CancellationToken cancellationToken)
     {
-        if (!await _files.WaitAsync(patience, cancellationToken).ConfigureAwait(false)) return;
+        var started = Environment.TickCount64;
+        try
+        {
+            if (!await _files.WaitAsync(patience, cancellationToken).ConfigureAwait(false)) return;
+            var reading = Task.Run(() =>
+            {
+                try
+                {
+                    Reading?.Invoke();
+                    read();
+                }
+                finally { _files.Release(); }
+            }, CancellationToken.None);
+            lock (_gate) _reading = reading;
+            var left = patience == Timeout.InfiniteTimeSpan ? patience : TimeSpan.FromMilliseconds(Math.Max(1, patience.TotalMilliseconds - (Environment.TickCount64 - started)));
+            await reading.WaitAsync(left, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException) { }
+    }
+
+    private void CatchUp()
+    {
         try
         {
             long epoch;
@@ -321,7 +368,6 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
             else if (read.Lines.Count > 0) Carry(epoch, output => _conversation.Lines(read.Lines, output));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-        finally { _files.Release(); }
     }
 
     // The last rows of the transcript, for the host. What is appended is told from exactly there on.
@@ -392,12 +438,12 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         {
             if (_held.TryRemove(question, out var waiting)) waiting.TrySetResult(null);
         }
-        foreach (var (question, decision, command) in output.Decisions)
-        {
-            // The request says what came of it. One that is gone was answered elsewhere.
-            if (!_held.TryRemove(question, out var waiting) || !waiting.TrySetResult((decision, command))) Result(agent, command, new JsonObject { ["status"] = "refused", ["reason"] = "not_asked" });
-        }
         foreach (var (command, result) in output.Results) Result(agent, command, result);
+        foreach (var (question, decision) in output.Decisions)
+        {
+            // The conversation says what comes of it. A request that is gone was answered elsewhere.
+            if (!_held.TryRemove(question, out var waiting) || !waiting.TrySetResult(decision)) Carry(gone => _conversation.Answered(question, gone));
+        }
     }
 
     private static void Result(TerminalAgent agent, string command, JsonObject result)
@@ -428,7 +474,7 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
     private static string? Text(JsonElement item, string name)
         => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    /// <summary>Closes the address and deletes the folder of the launch. Every caller waits for the same end.</summary>
+    /// <summary>Closes the address. Every caller waits for the same end.</summary>
     public ValueTask DisposeAsync()
     {
         Task cleanup;
@@ -442,9 +488,11 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         try { _listener.Close(); }
         catch (ObjectDisposedException) { }
         foreach (var waiting in _held.Values) waiting.TrySetResult(null);
-        // A file that does not answer does not hold up the end of the application.
-        await Task.WhenAny(Task.WhenAll([.. _workers, _typing]), Task.Delay(EndPatience)).ConfigureAwait(false);
-        TerminalAgentAdapter.Discard(_private);
+        // No hook is taken from here on. A file that does not answer does not hold up the end of the application.
+        await Task.WhenAny(_workers[0], Task.Delay(EndPatience)).ConfigureAwait(false);
+        Task[] serving;
+        lock (_gate) serving = [.. _serving];
+        await Task.WhenAny(Task.WhenAll([.. _workers, .. serving, _typing, _reading]), Task.Delay(EndPatience)).ConfigureAwait(false);
     }
 }
 

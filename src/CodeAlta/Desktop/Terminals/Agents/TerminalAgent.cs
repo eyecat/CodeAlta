@@ -96,7 +96,8 @@ internal sealed record AgentQuestion(string Id, string Kind, string Title, strin
 /// <summary>An answer of a choice.</summary>
 /// <param name="Id">What names it when it is chosen.</param>
 /// <param name="Label">What it says, as the agent words it.</param>
-internal sealed record AgentOption(string Id, string Label);
+/// <param name="Description">What the agent says it means, or nothing.</param>
+internal sealed record AgentOption(string Id, string Label, string Description);
 
 /// <summary>What came of sending a message to an agent.</summary>
 /// <param name="Status"><c>delivered</c>, <c>queued</c>, <c>refused</c>, <c>uncertain</c> or <c>failed</c>.</param>
@@ -147,7 +148,7 @@ internal sealed class TerminalAgent
     private readonly Func<int, long> _startTime;
     private readonly List<AgentRow> _rows = [];
     private readonly Dictionary<string, Pending> _commands = new(StringComparer.Ordinal);
-    private readonly Queue<Pending> _queue = new();
+    private readonly List<Pending> _queue = [];
     private readonly List<Action> _listeners = [];
     private TaskCompletionSource _wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private string? _secret;
@@ -155,6 +156,8 @@ internal sealed class TerminalAgent
     private bool _open, _consistent, _busy, _asking, _more, _ended, _limited;
     private AgentQuestion? _question;
     private long _loadingGeneration;
+    // Something was lost while the record was being read: what is read then may be from before it.
+    private bool _loadAgain;
     private int _loadFailures;
     private string? _sessionId, _sessionFile, _leafId, _model;
     private long _linkSeen;
@@ -219,37 +222,36 @@ internal sealed class TerminalAgent
         }
     }
 
-    /// <summary>Pastes a message in the editor of the agent, for an agent that takes what the user says nowhere else.</summary>
+    /// <summary>Pastes a message in the empty editor of the agent, for an agent that takes what the user says nowhere else.</summary>
     /// <param name="paste">What is written.</param>
-    /// <param name="mark">The mark of the prompt of the agent.</param>
-    /// <param name="before">What the editor showed before.</param>
+    /// <param name="prompt">How the prompt of the agent looks.</param>
     /// <param name="typed">Counts what was typed in the terminal, the paste included.</param>
     /// <returns>Null when it was written; why it was not otherwise.</returns>
-    internal string? Paste(string paste, char mark, out AgentEditor? before, out long typed)
+    internal string? Paste(string paste, AgentPrompt prompt, out long typed)
     {
-        AgentEditor? editor = null;
         typed = 0;
-        if (!ProcessIsTheSame()) { before = null; return "terminal"; }
-        var written = _terminal.WriteWhen(paste, null, screen => (editor = AgentEditor.Read(screen, mark, pasted: false)) is { AtStart: true }, out typed);
-        before = editor;
-        return written ? null : editor is { AtStart: false } ? "editor_in_use" : "not_at_prompt";
+        if (!ProcessIsTheSame()) return "terminal";
+        AgentEditor? editor = null;
+        if (_terminal.WriteWhen(paste, null, screen => (editor = AgentEditor.Read(screen, prompt.Mark))?.IsEmpty(prompt) == true, out typed)) return null;
+        return editor is not null && !editor.IsEmpty(prompt) ? "editor_in_use" : "not_at_prompt";
     }
 
-    /// <summary>Presses a key once the editor of the agent holds a message that was pasted, and nothing else.</summary>
-    /// <param name="key">The key.</param>
-    /// <param name="mark">The mark of the prompt of the agent.</param>
-    /// <param name="message">The message.</param>
-    /// <param name="before">What the editor showed before the paste.</param>
+    /// <summary>Presses a key, if the screen is the one it is for and nobody typed anything since a paste.</summary>
+    /// <param name="key">The key; empty to only look.</param>
+    /// <param name="ready">Whether the screen is the one the key is for.</param>
     /// <param name="typed">What <see cref="Paste"/> counted.</param>
-    internal AgentTyping Press(string key, char mark, string message, AgentEditor before, long typed)
+    internal AgentTyping Press(string key, Func<TerminalScreenText, bool> ready, long typed)
     {
         if (!ProcessIsTheSame()) return AgentTyping.Interfered;
-        if (_terminal.WriteWhen(key, typed, screen => AgentEditor.Read(screen, mark, pasted: true)?.Holds(message, before) == true, out var now)) return AgentTyping.Written;
+        if (_terminal.WriteWhen(key, typed, ready, out var now)) return AgentTyping.Written;
         return now == typed ? AgentTyping.NotWritten : AgentTyping.Interfered;
     }
 
+    /// <summary>What the terminal shows now.</summary>
+    internal TerminalScreenText Screen() => _terminal.ReadScreen();
+
     /// <summary>The editor the agent shows now, or null when it shows something else.</summary>
-    internal AgentEditor? Editor(char mark) => AgentEditor.Read(_terminal.ReadScreen(), mark, pasted: false);
+    internal AgentEditor? Editor(char mark) => AgentEditor.Read(_terminal.ReadScreen(), mark);
 
     /// <summary>Whether the program asked to be told a paste from typing, as one that takes input does.</summary>
     internal bool TellsPastes() => _terminal.TellsPastes();
@@ -656,7 +658,12 @@ internal sealed class TerminalAgent
     // Asks the agent for the last rows of the branch it is on. The rows are consistent with the generation once they arrive.
     private void LoadLocked()
     {
-        if (_loadingGeneration == _generation) return;
+        if (_loadingGeneration == _generation)
+        {
+            _loadAgain = true;
+            return;
+        }
+        _loadAgain = false;
         var generation = _loadingGeneration = _generation;
         var epoch = _epoch;
         var task = EnqueueLocked(new JsonObject { ["type"] = "branch", ["epoch"] = epoch, ["count"] = MaximumLoadedRows });
@@ -669,6 +676,11 @@ internal sealed class TerminalAgent
                 if (_loadingGeneration == generation) _loadingGeneration = 0;
                 // Another conversation was opened meanwhile: it asked for its own rows.
                 if (generation != _generation) return;
+                if (_loadAgain && _open && !_ended)
+                {
+                    LoadLocked();
+                    return;
+                }
                 if (!(done.IsCompletedSuccessfully && Text(done.Result, "status") == "ok" && done.Result.TryGetProperty("entries", out var loaded) && loaded.ValueKind == JsonValueKind.Array))
                 {
                     // The agent did not give the rows. It is asked again a few times, then at the next thing it says is missing.
@@ -711,12 +723,12 @@ internal sealed class TerminalAgent
     private JsonArray TakeLocked()
     {
         var commands = new JsonArray();
-        while (_queue.TryDequeue(out var pending))
+        foreach (var pending in _queue)
         {
-            if (pending.Result.Task.IsCompleted) continue;
             pending.Sent = true;
             commands.Add(pending.Command.DeepClone());
         }
+        _queue.Clear();
         if (_wake.Task.IsCompleted) _wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
         return commands;
     }
@@ -739,7 +751,7 @@ internal sealed class TerminalAgent
         command["id"] = id;
         var pending = new Pending(command);
         _commands[id] = pending;
-        _queue.Enqueue(pending);
+        _queue.Add(pending);
         _wake.TrySetResult();
         // An agent that does not answer leaves the command without a result: for a message, that is an uncertain delivery.
         _ = Task.Delay(CommandPatience, _time).ContinueWith(_ =>
@@ -749,6 +761,7 @@ internal sealed class TerminalAgent
             lock (_gate)
             {
                 _commands.Remove(id);
+                _queue.Remove(pending);
                 pending.Result.TrySetException(new TimeoutException(pending.Sent ? "sent" : "not_sent"));
             }
         }, TaskScheduler.Default);
@@ -902,8 +915,8 @@ internal sealed class TerminalAgent
         {
             foreach (var option in given.EnumerateArray())
             {
-                if (Text(option, "id") is { Length: > 0 and <= 128 } named && Text(option, "label") is { Length: > 0 and <= MaximumOptionText } label && options.Count < MaximumOptions && !options.Exists(known => known.Id == named))
-                    options.Add(new AgentOption(named, label));
+                if (Text(option, "id") is { Length: > 0 and <= 128 } named && Text(option, "label") is { Length: > 0 and <= MaximumOptionText } label && (Text(option, "description") ?? string.Empty) is { Length: <= MaximumOptionText } description && options.Count < MaximumOptions && !options.Exists(known => known.Id == named))
+                    options.Add(new AgentOption(named, label, description));
                 else whole = false;
             }
         }

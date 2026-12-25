@@ -41,14 +41,17 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     internal static readonly TimeSpan CallPatience = TimeSpan.FromSeconds(10);
     /// <summary>How often the server is asked whether it still answers.</summary>
     internal static readonly TimeSpan PulsePace = TimeSpan.FromSeconds(5);
-    /// <summary>How long the rest of an update may take once it started.</summary>
-    internal static readonly TimeSpan UpdatePatience = TimeSpan.FromSeconds(30);
+    /// <summary>
+    /// How many times <see cref="PulsePace"/> a stream may take to begin with its first update, and an update to
+    /// arrive once it started. Between two updates a stream is silent for as long as nothing happens.
+    /// </summary>
+    internal const int PulsesOfPatience = 6;
     /// <summary>How many looks in a row must find no editor before Console is said to wait for an answer.</summary>
     internal const int LooksWithoutEditor = 4;
-    /// <summary>How many looks in a row must find no state file before nothing is known of the program.</summary>
+    /// <summary>How many looks in a row must find no state that can be read before nothing is known of the program, or one of another conversation than its server tells.</summary>
     internal const int LooksWithoutState = 8;
-    /// <summary>The mark of the prompt of the program. The one of its shell mode is another.</summary>
-    internal const char Mark = '>';
+    /// <summary>The prompt of the program. The one of its shell mode has another mark. Its empty editor can name the mode of the program.</summary>
+    internal static readonly AgentPrompt Prompt = new('>', static text => ModeHint().IsMatch(text));
     /// <summary>What the address of a link starts with, and the files of the folder of its launch.</summary>
     internal const string Scheme = "antigravity:", LogName = "agy.log", StateName = "agy.state";
     /// <summary>The most commands and skills listed.</summary>
@@ -74,7 +77,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
 
     private readonly Lock _gate = new();
     private readonly string _token, _folder, _private;
-    private readonly TimeSpan _pulse;
+    private readonly TimeSpan _pulse, _patience;
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly AntigravityConversation _conversation = new(static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     private readonly CancellationTokenSource _closing = new();
@@ -85,19 +88,24 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     // Both change under the lock with the conversation: what one route read is never told once the other is used.
     private Route _route;
     private CancellationTokenSource? _streaming;
-    private Task _stream = Task.CompletedTask, _typing = Task.CompletedTask;
+    // Each ends with its stream, which disposes of what cancels it; one that was replaced is still waited for.
+    private readonly List<Task> _streams = [];
+    private Task _typing = Task.CompletedTask;
     // Of the reader of the files alone.
     private readonly AppendedFile _log;
     private AppendedFile? _transcript;
     private string? _shown, _told;
     private long _introduced, _transcriptEpoch = -1;
-    private int _withoutState, _withoutEditor;
+    private int _withoutState, _withoutEditor, _withoutLog, _elsewhere;
     private long _sequence;
     private Task? _cleanup;
 
+    /// <summary>What a test does with an update that was read, before it is told to the conversation.</summary>
+    internal Action<JsonElement>? Updating { get; set; }
+
     private AntigravityLink(string folder, string token, string @private, TimeSpan pulse)
     {
-        (_folder, _token, _private, _pulse) = (folder, token, @private, pulse);
+        (_folder, _token, _private, _pulse, _patience) = (folder, token, @private, pulse, pulse * PulsesOfPatience);
         _log = new AppendedFile(Path.Combine(@private, LogName), MaximumLogBytes);
         _workers = [Task.Run(FollowAsync), Task.Run(PumpCommandsAsync)];
     }
@@ -105,10 +113,13 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     /// <inheritdoc />
     public string Url => Scheme + _private;
 
+    /// <inheritdoc />
+    public string? Folder => _private;
+
     /// <summary>Prepares the link of one launch: nothing is opened until the program writes its log.</summary>
     /// <param name="folder">The folder the agent starts in.</param>
     /// <param name="token">What the server of the program is told to ask of its callers.</param>
-    /// <param name="private">The folder of the launch, in which the program writes its log and its state; deleted when the link ends.</param>
+    /// <param name="private">The folder of the launch, in which the program writes its log and its state.</param>
     internal static AntigravityLink Start(string folder, string token, string @private) => Start(folder, token, @private, PulsePace);
 
     /// <summary>Prepares the link of one launch.</summary>
@@ -161,6 +172,20 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     [GeneratedRegex(@"\] Streaming conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*$")]
     private static partial Regex ShownLine();
 
+    [GeneratedRegex(@"\A[A-Z][A-Za-z -]{0,40} mode: .{0,120} \(shift\+tab to cycle\)\z")]
+    private static partial Regex ModeHint();
+
+    [GeneratedRegex(@"\A\s*▸ (.+) \(alt\+m to send immediately\)\s*\z")]
+    private static partial Regex KeptLine();
+
+    /// <summary>How many times a screen shows a message among those the program keeps for after the answer it works on.</summary>
+    internal static int Kept(TerminalScreenText screen, string message)
+    {
+        ArgumentNullException.ThrowIfNull(screen);
+        ArgumentNullException.ThrowIfNull(message);
+        return screen.Rows.Count(row => KeptLine().Match(row) is { Success: true } kept && ClaudeConversation.Same(kept.Groups[1].Value, message));
+    }
+
     // The log says where the server listens, once, and each conversation the interface starts to show; the state
     // file says what the program is and, without the server, what its interface shows.
     private async Task FollowAsync()
@@ -174,6 +199,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
             {
                 var log = _log.Fresh();
                 if (log.State == AppendedState.Rewritten) log = _log.Record();
+                _withoutLog = log.State == AppendedState.Read ? 0 : _withoutLog + 1;
                 foreach (var line in log.Lines)
                 {
                     if (!_port.Task.IsCompleted && PortLine().Match(line) is { Success: true } port && int.TryParse(port.Groups[1].Value, out var number) && number is > 0 and < 65536) _port.TrySetResult(number);
@@ -202,6 +228,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
                     _ready.TrySetResult();
                 }
                 if (route == Route.Server && _shown is { } shown) Show(shown);
+                if (route == Route.Server && Astray(told)) (route, _) = (Route.Documented, LeaveServer(CancellationToken.None));
                 if (route == Route.Documented) Read(agent, told);
                 Carry(_conversation.Tick);
             }
@@ -209,25 +236,40 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
         catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException) { }
     }
 
+    // Whether the conversation the server is asked for is no longer known to be the one the interface shows: the
+    // program says that it shows another one, for longer than one change takes to be in its log and its state, or it
+    // says nothing any more in either.
+    private bool Astray(string? told)
+    {
+        if (told is null) return _withoutLog >= LooksWithoutState;
+        using var document = JsonDocument.Parse(told);
+        lock (_gate) _elsewhere = _conversation.IsElsewhere(document.RootElement) ? _elsewhere + 1 : 0;
+        return _elsewhere >= LooksWithoutState;
+    }
+
     // What the command of the settings last wrote: the state of the program, as one JSON object. Null when there is
-    // none, also when there was one: what it said is then no longer known to be so.
+    // none that can be read, also when there was one: what it said is then no longer known to be so. One look can find
+    // the file while it is written.
     private string? Told()
     {
         try
         {
             var path = Path.Combine(_private, StateName);
-            if (AppendedFile.Length(path) is not { } length)
+            if (AppendedFile.Length(path) is > 0 and <= MaximumStateBytes)
             {
-                if (++_withoutState >= LooksWithoutState) _told = null;
-                return _told;
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var bytes = new byte[(int)Math.Min(stream.Length, MaximumStateBytes)];
+                stream.ReadExactly(bytes);
+                using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
+                if (document.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    _withoutState = 0;
+                    return _told = document.RootElement.GetRawText();
+                }
             }
-            _withoutState = 0;
-            if (length is 0 or > MaximumStateBytes) return _told;
-            var text = File.ReadAllText(path, Encoding.UTF8);
-            using var document = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 32 });
-            if (document.RootElement.ValueKind == JsonValueKind.Object) _told = text;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException) { }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
+        if (++_withoutState >= LooksWithoutState) _told = null;
         return _told;
     }
 
@@ -240,7 +282,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
             return;
         }
         // A question the state does not tell of stands where the editor was.
-        _withoutEditor = agent.Editor(Mark) is null ? _withoutEditor + 1 : 0;
+        _withoutEditor = agent.Editor(Prompt.Mark) is null ? _withoutEditor + 1 : 0;
         long epoch = 0;
         string? path = null;
         Carry(output =>
@@ -259,8 +301,9 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
         }
         var file = new AppendedFile(path, MaximumTranscriptBytes);
         var record = file.Record();
-        // The record is not known until its file can be read: the host waits for it.
-        if (record.State != AppendedState.Read) return;
+        // The record is not known until its file can be read: the host waits for it. A conversation the program just
+        // started has no file until its first message: nothing was said in it.
+        if (record.State == AppendedState.Unreadable) return;
         (_transcript, _transcriptEpoch) = (file, epoch);
         Carry(output => _conversation.Lines(record.Lines, record: true, record.Cut, output));
     }
@@ -273,7 +316,36 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
             _streaming?.Cancel();
             var streaming = _streaming = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token);
             Carry(output => _conversation.Shown(conversation, output));
-            _stream = Task.Run(() => StreamAsync(conversation, streaming.Token));
+            _streams.RemoveAll(static stream => stream.IsCompleted);
+            _streams.Add(Task.Run(async () =>
+            {
+                try { await StreamAsync(conversation, streaming.Token).ConfigureAwait(false); }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        if (_streaming == streaming) _streaming = null;
+                        streaming.Dispose();
+                    }
+                }
+            }));
+        }
+    }
+
+    // The server no longer tells what the interface shows: Chat stops rather than show what may be old, and the
+    // program is read from what it tells and writes from then on. False when it was left already.
+    private bool LeaveServer(CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            if (!CarryStream(cancellationToken, output =>
+            {
+                _conversation.Lost(output);
+                _conversation.Limited = true;
+                _route = Route.Documented;
+            })) return false;
+            _streaming?.Cancel();
+            return true;
         }
     }
 
@@ -309,25 +381,29 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
                     body.CopyTo(framed, 5);
                     using var request = Request("StreamAgentStateUpdates", new ByteArrayContent(framed), "application/connect+json");
                     request.Headers.TryAddWithoutValidation("Connect-Protocol-Version", "1");
-                    using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, stalled.Token).ConfigureAwait(false);
+                    // The answer and its first update come at once: a server that holds them back tells nothing.
+                    using var beginning = CancellationTokenSource.CreateLinkedTokenSource(stalled.Token);
+                    beginning.CancelAfter(_patience);
+                    using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, beginning.Token).ConfigureAwait(false);
                     if (!response.IsSuccessStatusCode) break;
-                    await using var stream = await response.Content.ReadAsStreamAsync(stalled.Token).ConfigureAwait(false);
+                    await using var stream = await response.Content.ReadAsStreamAsync(beginning.Token).ConfigureAwait(false);
                     var header = new byte[5];
                     while (true)
                     {
-                        await stream.ReadExactlyAsync(header, stalled.Token).ConfigureAwait(false);
+                        // Only the first byte of an update that follows can be long in coming.
+                        await stream.ReadExactlyAsync(header.AsMemory(0, 1), read ? stalled.Token : beginning.Token).ConfigureAwait(false);
+                        using var patience = CancellationTokenSource.CreateLinkedTokenSource(stalled.Token);
+                        patience.CancelAfter(_patience);
+                        await stream.ReadExactlyAsync(header.AsMemory(1), patience.Token).ConfigureAwait(false);
                         var length = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(1));
                         // An update that is not read leaves the conversation as it was: this route is of no use any more.
                         if (length > MaximumUpdateBytes) { over = true; break; }
                         var message = new byte[(int)length];
-                        using (var patience = CancellationTokenSource.CreateLinkedTokenSource(stalled.Token))
-                        {
-                            patience.CancelAfter(UpdatePatience);
-                            await stream.ReadExactlyAsync(message, patience.Token).ConfigureAwait(false);
-                        }
+                        await stream.ReadExactlyAsync(message, patience.Token).ConfigureAwait(false);
                         // The last frame says how the stream ended, and holds no update.
                         if ((header[0] & 2) != 0) break;
                         using var document = JsonDocument.Parse(message, new JsonDocumentOptions { MaxDepth = 256 });
+                        Updating?.Invoke(document.RootElement);
                         // The first update is the conversation as it is now. After another stream, what changed in between was told to nobody.
                         if (!read && opened && !CarryStream(cancellationToken, _conversation.Reopen)) return;
                         (read, opened) = (true, true);
@@ -337,19 +413,14 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
                 catch (OperationCanceledException) when (stalled.IsCancellationRequested) { break; }
                 catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException or InvalidOperationException or OperationCanceledException) { }
                 if (over) break;
+                // What was told may be old from here on, until another stream tells it again.
+                if (read && !CarryStream(cancellationToken, _conversation.Lost)) return;
                 if (read) attempt = 0;
                 // A conversation that was just created may not be there yet; one whose stream ended is asked for again.
                 try { await Task.Delay(TimeSpan.FromSeconds(1), stalled.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
             }
-            // The server no longer tells this conversation: Chat stops rather than show what may be old, and the
-            // program is read from what it tells and writes from then on.
-            CarryStream(cancellationToken, output =>
-            {
-                _conversation.Lost(output);
-                _conversation.Limited = true;
-                _route = Route.Documented;
-            });
+            LeaveServer(cancellationToken);
         }
         finally
         {
@@ -358,7 +429,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
         }
     }
 
-    // Ends a stream whose server does not answer, twice in a row.
+    // Ends a stream whose server does not answer as it does when it works, twice in a row.
     private async Task PulseAsync(CancellationTokenSource stalled)
     {
         try
@@ -370,12 +441,10 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
                 patience.CancelAfter(_pulse);
                 try
                 {
-                    // Any answer is one, whatever it says.
-                    using var request = Request("Heartbeat", new ByteArrayContent("{}"u8.ToArray()), "application/json");
-                    using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, patience.Token).ConfigureAwait(false);
-                    missed = 0;
+                    using var answer = (await CallAsync("Heartbeat", [], patience.Token).ConfigureAwait(false)).Answer;
+                    missed = answer?.RootElement.ValueKind == JsonValueKind.Object ? 0 : missed + 1;
                 }
-                catch (Exception exception) when (exception is HttpRequestException or OperationCanceledException && !stalled.IsCancellationRequested) { missed++; }
+                catch (OperationCanceledException) when (!stalled.IsCancellationRequested) { missed++; }
             }
             await stalled.CancelAsync().ConfigureAwait(false);
         }
@@ -462,8 +531,12 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
         if (begun.Typed is { } message) _typing = TypeAsync(agent, message, cancellationToken);
         foreach (var (answered, interaction) in begun.Interactions)
         {
-            var (done, refused) = await CallAsync("HandleCascadeUserInteraction", interaction, cancellationToken).ConfigureAwait(false);
-            using (done) Carry(output => _conversation.Answered(answered, done is not null ? "answered" : refused ? "refused" : "uncertain", output));
+            // It is asked again right before it leaves: a call that answers names the step, not the question.
+            bool asked;
+            lock (_gate) asked = _conversation.Answers(answered);
+            var (done, refused) = asked ? await CallAsync("HandleCascadeUserInteraction", interaction, cancellationToken).ConfigureAwait(false) : (null, true);
+            // The server says nothing but an empty object when it took one. The step then says what came of it.
+            using (done) Carry(output => _conversation.Answered(answered, done is { RootElement: { ValueKind: JsonValueKind.Object } said } && !said.EnumerateObject().Any() ? "taken" : refused ? "refused" : "uncertain", output));
         }
     }
 
@@ -480,8 +553,8 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
         }
         try
         {
-            await TypedMessage.TypeAsync(message, agent, Mark, Holding, (status, reason) => Carry(output => _conversation.End(status, reason, output)), _conversation.Entered,
-                () => Carry(_conversation.Taken), cancellationToken).ConfigureAwait(false);
+            await TypedMessage.TypeAsync(message, agent, Prompt, Holding, (status, reason) => Carry(output => _conversation.End(status, reason, output)), _conversation.Entered,
+                Kept, () => Carry(_conversation.Queued), cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
     }
@@ -559,7 +632,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     private static string? Text(JsonElement item, string name)
         => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    /// <summary>Stops listening to the program and deletes the folder of its launch. Every caller waits for the same end.</summary>
+    /// <summary>Stops listening to the program. Every caller waits for the same end.</summary>
     public ValueTask DisposeAsync()
     {
         Task cleanup;
@@ -571,10 +644,9 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     {
         await _closing.CancelAsync().ConfigureAwait(false);
         // The files that do not answer do not hold up the end of the application.
-        Task stream;
-        lock (_gate) stream = _stream;
-        await Task.WhenAny(Task.WhenAll([.. _workers, _typing, stream]), Task.Delay(ClaudeLink.EndPatience)).ConfigureAwait(false);
+        Task[] streams;
+        lock (_gate) streams = [.. _streams];
+        await Task.WhenAny(Task.WhenAll([.. _workers, _typing, .. streams]), Task.Delay(ClaudeLink.EndPatience)).ConfigureAwait(false);
         _http.Dispose();
-        TerminalAgentAdapter.Discard(_private);
     }
 }

@@ -47,7 +47,7 @@ internal sealed class CodexConversation
     internal const int MaximumPages = 8;
     private const int MaximumText = 256 * 1024, MaximumToolText = 16 * 1024, MaximumId = 512;
 
-    private sealed record Asked(string Method, string? Thread);
+    private sealed record Asked(string Method, string? Thread, long Number);
     private sealed record Own(string Command, long At, Func<JsonElement, CodexOutput, JsonObject?> Answer);
     private sealed class Writing(long live, bool answer)
     {
@@ -62,9 +62,11 @@ internal sealed class CodexConversation
     private readonly Dictionary<string, Asked> _asked = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string?> _prompts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Own> _own = new(StringComparer.Ordinal);
+    // Requests of the host whose answer it no longer waits for: the interface is not told those answers either.
+    private readonly HashSet<string> _late = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Writing> _writing = new(StringComparer.Ordinal);
     private string? _thread, _turn, _path, _model;
-    private long _epoch, _live, _number;
+    private long _epoch, _live, _number, _switches, _switched;
     private bool _open, _busy, _waiting, _recorded, _unusable;
 
     /// <summary>Whether the conversation can no longer be followed: nothing is read or sent any more.</summary>
@@ -82,11 +84,16 @@ internal sealed class CodexConversation
 
     private bool Asking => _waiting || _prompts.Values.Any(thread => thread is null || thread == _thread);
 
+    // Whether the interface asked for another conversation and was not answered yet: which one it shows is not known.
+    private bool Switching => _asked.Values.Any(asked => asked.Method != "thread/unsubscribe" || (asked.Thread is not null && asked.Thread == _thread));
+
     /// <summary>Reads a message the interface sends the app-server. It is always passed on.</summary>
     internal void FromInterface(JsonElement message, CodexOutput output)
     {
         if (Broken) return;
-        Interface(message, output);
+        // Whatever the shape of a message, it only costs Chat its conversation.
+        try { Interface(message, output); }
+        catch (InvalidOperationException) { output.Broken = "shape"; }
         if (output.Broken is not null) Break(output);
     }
 
@@ -97,13 +104,14 @@ internal sealed class CodexConversation
         if (!TryKey(message, "id", output, out var id) || id is null) return;
         if (Text(message, "method") is { } method)
         {
-            // The identifiers of the host are its own: an answer to one of them would be taken for the answer to the host.
+            // The host names its requests so: of an answer to such a name it is not known whose it is.
             if (id.StartsWith("s:" + _prefix, StringComparison.Ordinal)) { output.Broken = "reserved_id"; return; }
-            // What says which conversation the interface shows.
+            // What says which conversation the interface shows. A thread it opens for itself is none.
+            if (method is "thread/start" or "thread/fork" && message.TryGetProperty("params", out var own) && own.ValueKind == JsonValueKind.Object && own.TryGetProperty("ephemeral", out var aside) && aside.ValueKind == JsonValueKind.True) return;
             if (method is "thread/start" or "thread/resume" or "thread/fork" or "thread/unsubscribe")
             {
                 if (_asked.Count >= MaximumRemembered) { output.Broken = "overflow"; return; }
-                _asked[id] = new Asked(method, message.TryGetProperty("params", out var parameters) ? Text(parameters, "threadId") : null);
+                _asked[id] = new Asked(method, message.TryGetProperty("params", out var parameters) ? Text(parameters, "threadId") : null, ++_switches);
             }
             return;
         }
@@ -115,7 +123,12 @@ internal sealed class CodexConversation
     /// <returns>False when the message answers a request of the host: the interface never asked, and is not told.</returns>
     internal bool FromServer(JsonElement message, CodexOutput output)
     {
-        var forwarded = Server(message, output);
+        var forwarded = true;
+        try { forwarded = Server(message, output); }
+        catch (InvalidOperationException)
+        {
+            if (!Broken) output.Broken = "shape";
+        }
         if (output.Broken is not null) Break(output);
         return forwarded;
     }
@@ -131,13 +144,17 @@ internal sealed class CodexConversation
         var known = TryKey(message, "id", Broken ? new CodexOutput() : output, out var id);
         if (id is not null && method is null)
         {
+            Expire(output);
             if (_own.Remove(id, out var own))
             {
-                if (own.Answer(message, output) is { } result) output.Results.Add((own.Command, result));
+                JsonObject? result;
+                try { result = own.Answer(message, output); }
+                catch (InvalidOperationException) { result = new JsonObject { ["status"] = "uncertain", ["reason"] = "unreadable_answer" }; }
+                if (result is not null) output.Results.Add((own.Command, result));
                 return false;
             }
             // An answer the host no longer waits for.
-            if (id.StartsWith("s:" + _prefix, StringComparison.Ordinal)) return false;
+            if (_late.Remove(id)) return false;
             if (!Broken && _asked.Remove(id, out var asked) && message.TryGetProperty("result", out var answer)) Answered(asked, answer, output);
             return true;
         }
@@ -177,7 +194,7 @@ internal sealed class CodexConversation
                 }
                 break;
             case "turn/started":
-                _turn = parameters.TryGetProperty("turn", out var started) ? Text(started, "id") : _turn;
+                _turn = parameters.TryGetProperty("turn", out var started) ? Text(started, "id") : null;
                 _busy = true;
                 _recorded = true;
                 State(output);
@@ -187,6 +204,8 @@ internal sealed class CodexConversation
                 Discard(output, static _ => true);
                 break;
             case "item/started":
+                // The turn that runs, when nothing said which one it is.
+                if (_busy) _turn ??= Text(parameters, "turnId");
                 if (parameters.TryGetProperty("item", out var begun)) Started(begun, output);
                 break;
             case "item/agentMessage/delta":
@@ -246,8 +265,21 @@ internal sealed class CodexConversation
             if (asked.Thread is not null && asked.Thread == _thread) Close(output, "left");
             return;
         }
-        if (!answer.TryGetProperty("thread", out var thread) || thread.ValueKind != JsonValueKind.Object || Text(thread, "id") is not { } id) return;
+        // The interface shows another conversation, and which one is not said.
+        if (answer.ValueKind != JsonValueKind.Object || !answer.TryGetProperty("thread", out var thread) || thread.ValueKind != JsonValueKind.Object || Text(thread, "id") is not { } id)
+        {
+            output.Broken = "shape";
+            return;
+        }
         if (thread.TryGetProperty("ephemeral", out var ephemeral) && ephemeral.ValueKind == JsonValueKind.True) return;
+        // Answered after what was asked later: which of the two the interface shows is not known until it asks again.
+        if (asked.Number < _switched)
+        {
+            Close(output, "unknown");
+            _thread = null;
+            return;
+        }
+        _switched = asked.Number;
         var same = _open && id == _thread;
         if (!same)
         {
@@ -257,6 +289,13 @@ internal sealed class CodexConversation
             // A thread that was just started has no record yet, and the app-server refuses to read one.
             _recorded = asked.Method != "thread/start";
             _busy = _waiting = _unusable = false;
+        }
+        else
+        {
+            // One that was just started can have a record by now. What was being written, and in which turn, is told anew.
+            _recorded |= asked.Method != "thread/start";
+            _turn = null;
+            Discard(output, static _ => true);
         }
         // What the app-server says of the thread now, also of one that is already shown.
         _path = Text(thread, "path") ?? _path;
@@ -299,6 +338,7 @@ internal sealed class CodexConversation
         foreach (var (key, own) in _own.ToArray())
         {
             _own.Remove(key);
+            Late(key, output);
             output.Results.Add((own.Command, Refused("stale")));
         }
     }
@@ -443,7 +483,13 @@ internal sealed class CodexConversation
             output.Results.Add((id, Refused("unavailable")));
             return;
         }
-        Expire();
+        Expire(output);
+        if (output.Broken is not null)
+        {
+            Break(output);
+            output.Results.Add((id, Refused("unavailable")));
+            return;
+        }
         if (!_open || epoch != _epoch || _thread is not { } thread)
         {
             output.Results.Add((id, Refused("stale")));
@@ -458,7 +504,7 @@ internal sealed class CodexConversation
                     output.Results.Add((id, new JsonObject { ["status"] = "ok", ["entries"] = new JsonArray(), ["more"] = false }));
                     break;
                 }
-                Load(output, id, thread, count, null, [], 1);
+                Load(output, id, thread, count, null, [], 1, _milliseconds());
                 break;
             case "commands":
                 // The app-server lists no command of the interface: there is nothing to offer that the user could not be misled by.
@@ -468,6 +514,7 @@ internal sealed class CodexConversation
                 var text = Text(command, "text") ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(text) || text.Length > MaximumText) output.Results.Add((id, Refused("invalid")));
                 else if (Asking) output.Results.Add((id, Refused("asking")));
+                else if (Switching) output.Results.Add((id, Refused("changing")));
                 else if (_unusable) output.Results.Add((id, Refused("unavailable")));
                 // A command of the interface runs in the interface only: sent as a message, the model would read its name.
                 else if (IsCommand(text)) output.Results.Add((id, Refused("console_command")));
@@ -499,11 +546,11 @@ internal sealed class CodexConversation
             var named = answer.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object
                 && (turn is null ? result.TryGetProperty("turn", out var started) && Text(started, "id") is not null : Text(result, "turnId") is not null);
             return named ? new JsonObject { ["status"] = "delivered" } : new JsonObject { ["status"] = "uncertain", ["reason"] = "unreadable_answer" };
-        });
+        }, _milliseconds());
     }
 
     // Reads the record a page of turns at a time, the latest first, until it has the rows asked for.
-    private void Load(CodexOutput output, string id, string thread, int count, string? cursor, List<JsonObject> newer, int page)
+    private void Load(CodexOutput output, string id, string thread, int count, string? cursor, List<JsonObject> newer, int page, long at)
     {
         var parameters = new JsonObject { ["threadId"] = thread, ["limit"] = LoadedTurns, ["itemsView"] = "full" };
         if (cursor is not null) parameters["cursor"] = cursor;
@@ -528,16 +575,17 @@ internal sealed class CodexConversation
             // Turns can hold nothing that is shown: older ones are read until the rows are there, within a bound.
             if (next is not null && entries.Count < count && page < MaximumPages)
             {
-                Load(then, id, thread, count, next, entries, page + 1);
+                Load(then, id, thread, count, next, entries, page + 1, at);
                 return null;
             }
             var rows = new JsonArray();
             foreach (var entry in entries.Skip(Math.Max(0, entries.Count - count))) rows.Add(entry);
             return new JsonObject { ["status"] = "ok", ["entries"] = rows, ["more"] = next is not null || entries.Count > count };
-        });
+        }, at);
     }
 
-    private void Ask(CodexOutput output, string command, string method, JsonObject parameters, Func<JsonElement, CodexOutput, JsonObject?> answer)
+    // Everything asked for one command is waited for from the time the command was given.
+    private void Ask(CodexOutput output, string command, string method, JsonObject parameters, Func<JsonElement, CodexOutput, JsonObject?> answer, long at)
     {
         if (_own.Count >= MaximumOwn)
         {
@@ -545,19 +593,26 @@ internal sealed class CodexConversation
             return;
         }
         var id = _prefix + (++_number).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        _own["s:" + id] = new Own(command, _milliseconds(), answer);
+        _own["s:" + id] = new Own(command, at, answer);
         output.Requests.Add(new JsonObject { ["id"] = id, ["method"] = method, ["params"] = parameters });
     }
 
     // A request the app-server did not answer in the time the host waits for its command is no longer waited for:
     // the host said what it knows of it, and a late answer changes nothing.
-    private void Expire()
+    private void Expire(CodexOutput output)
     {
         var now = _milliseconds();
         foreach (var (key, own) in _own.ToArray())
         {
-            if (now - own.At > OwnPatience) _own.Remove(key);
+            if (now - own.At > OwnPatience && _own.Remove(key)) Late(key, output);
         }
+    }
+
+    // An answer that is forgotten would be passed on to the interface, which never asked.
+    private void Late(string key, CodexOutput output)
+    {
+        if (_late.Count < MaximumRemembered) _late.Add(key);
+        else output.Broken = "overflow";
     }
 
     private void Emit(CodexOutput output, string type, JsonObject body)

@@ -52,6 +52,20 @@ public sealed class ClaudeConversationTests
             return output;
         }
 
+        /// <summary>The hook of a question was given the answer of Chat.</summary>
+        public ClaudeOutput Given(string question, bool given = true) => Do((conversation, output) => conversation.Given(question, given, output));
+
+        /// <summary>The terminal was looked at so many times, and showed the editor or something else.</summary>
+        public ClaudeOutput Looked(bool editor, int times = 1) => Do((conversation, output) => { for (var look = 0; look < times; look++) conversation.Looked(editor, output); });
+
+        /// <summary>A tool of the main conversation is called and asks whether it may run.</summary>
+        public ClaudeOutput Ask(string question, string tool, string input, string? call = null)
+        {
+            var fields = "\"tool_name\":\"" + tool + "\",\"tool_input\":" + input;
+            Hook("PreToolUse", fields + ",\"tool_use_id\":\"" + (call ?? "call-" + question) + "\"");
+            return Hook("PermissionRequest", fields, question: question);
+        }
+
         /// <summary>The message on its way was pasted, and Enter was pressed when it is told so.</summary>
         public void Typed(ClaudeOutput sent, bool enter = true)
         {
@@ -200,14 +214,15 @@ public sealed class ClaudeConversationTests
         Assert.AreEqual("empty", Reason(reader.Send("  \n")));
         Assert.AreEqual("stale", Reason(reader.Send("Hello", epoch: 7)));
 
-        var asked = reader.Hook("PermissionRequest", "\"tool_name\":\"Bash\"", question: "q1");
+        var asked = reader.Ask("q1", "Bash", "{}", call: "t1");
         Assert.IsTrue(asked.Events.Single()["asking"]!.GetValue<bool>());
         var refused = reader.Send("Hello");
         Assert.AreEqual("asking", Reason(refused));
         Assert.IsNull(refused.Typed);
         // What only tells of the question does not answer it; what the tool did afterwards does.
         Assert.AreEqual(0, reader.Hook("Notification", "\"notification_type\":\"permission_prompt\"").Events.Count);
-        Assert.IsFalse(reader.Hook("PostToolUse", "\"tool_name\":\"Bash\"").Events.Single()["asking"]!.GetValue<bool>());
+        Assert.AreEqual(0, reader.Hook("PostToolUse", "\"tool_name\":\"Bash\",\"tool_use_id\":\"t2\"").Events.Count, "another call");
+        Assert.IsFalse(reader.Hook("PostToolUse", "\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\"").Events.Single()["asking"]!.GetValue<bool>());
         Assert.AreEqual(0, reader.Answered("q1").Events.Count, "the hook that was held ends after the question did");
 
         // A question whose hook ended with nothing after it (the user said no) is over too.
@@ -246,9 +261,101 @@ public sealed class ClaudeConversationTests
         Assert.IsTrue(sub.Events.Single()["asking"]!.GetValue<bool>());
         Assert.IsNull(sub.Events.Single()["question"]);
         Assert.AreEqual(0, reader.Hook("Stop").Settled.Count);
-        Assert.AreEqual("q3", reader.Do(static (conversation, output) => conversation.Unasked(output)).Settled.Single(), "its place shows the editor again");
+        Assert.AreEqual("q3", reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion).Settled.Single(), "its place shows the editor again");
         reader.Hook("PermissionRequest", Permission("four"), question: "q4");
         Assert.AreEqual("q4", reader.Hook("Interrupt").Settled.Single());
+    }
+
+    [TestMethod]
+    public void TheSameCallMadeAgainAsksAnotherQuestion()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Ask("q1", "Bash", "{\"command\":\"ls\"}", call: "t1");
+        Assert.AreEqual("q1", reader.Hook("PostToolUse", Call("t1", "ls")).Settled.Single());
+        reader.Ask("q2", "Bash", "{\"command\":\"ls\"}", call: "t2");
+        Assert.AreEqual(0, reader.Hook("PostToolUse", Call("t1", "ls")).Settled.Count, "the end of the first is told again");
+        Assert.AreEqual("q2", reader.Hook("PostToolUse", Call("t2", "ls")).Settled.Single());
+
+        // The question comes before the hook of its call: that call is the one it is about.
+        reader.Hook("PermissionRequest", Permission("ls"), question: "q3");
+        reader.Hook("PreToolUse", Call("t3", "ls"));
+        Assert.AreEqual(0, reader.Hook("PostToolUse", Call("t9", "pwd")).Settled.Count);
+        Assert.AreEqual("q3", reader.Hook("PostToolUse", Call("t3", "ls")).Settled.Single());
+
+        // Two calls that are alike: nobody knows which one is asked about, so neither is answered from Chat.
+        reader.Hook("PreToolUse", Call("t4", "ls"));
+        reader.Hook("PreToolUse", Call("t5", "ls"));
+        var alike = reader.Hook("PermissionRequest", Permission("ls"), question: "q4").Events.Single();
+        Assert.IsTrue(alike["asking"]!.GetValue<bool>());
+        Assert.IsNull(alike["question"]);
+        Assert.AreEqual(0, reader.Hook("PostToolUse", Call("t4", "ls")).Settled.Count);
+    }
+
+    [TestMethod]
+    public void EachQuestionIsOverAfterItsOwnLooksAtTheEditor()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Ask("q1", "Bash", "{\"command\":\"one\"}");
+        Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion - 1).Settled.Count);
+        // Another one is asked just before the last look: it was not looked at yet.
+        reader.Ask("q2", "Bash", "{\"command\":\"two\"}");
+        CollectionAssert.AreEqual(new[] { "q1" }, reader.Looked(editor: true).Settled);
+        // Console shows it in between: the looks count anew.
+        reader.Looked(editor: false);
+        Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksWithoutQuestion - 1).Settled.Count);
+        Assert.AreEqual("asking", Reason(reader.Send("Hello")));
+        CollectionAssert.AreEqual(new[] { "q2" }, reader.Looked(editor: true).Settled);
+    }
+
+    private static string Result(string call, bool failed, string? decision = null, string source = "hook")
+        => "{\"type\":\"user\",\"uuid\":\"r-" + call + "\"" + (decision is null ? "" : ",\"permissionDecision\":{\"decision\":\"" + decision + "\",\"source\":\"" + source + "\"}")
+            + ",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"" + call + "\",\"is_error\":" + (failed ? "true" : "false") + ",\"content\":\"x\"}]}}";
+
+    [TestMethod]
+    [DataRow("allow", "accept", "hook", "answered", null)]
+    [DataRow("allow", "accept", "user_temporary", "refused", "answered_in_console")]
+    [DataRow("allow", "reject", "user_reject", "refused", "answered_in_console")]
+    [DataRow("deny", "reject", "hook", "answered", null)]
+    [DataRow("deny", "accept", "user_temporary", "refused", "answered_in_console")]
+    public void AnAnswerIsAnsweredWhenTheTranscriptSaysItWasTheOneThatCounted(string answer, string decision, string source, string status, string? reason)
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Ask("q1", "Bash", "{\"command\":\"ls\"}", call: "t1");
+        reader.Answer("q1", answer);
+        Assert.AreEqual(0, reader.Given("q1").Results.Count, "that the hook was answered is not that the answer counted");
+        var told = reader.Lines(Result("t1", decision == "reject", decision, source));
+        Assert.AreEqual((status, reason), (Status(told), Reason(told)));
+        Assert.IsFalse(told.Events.Last()["asking"]!.GetValue<bool>());
+    }
+
+    [TestMethod]
+    public void AnAnswerNothingConfirmsIsUncertainAndTheQuestionStaysConsoles()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Ask("q1", "Bash", "{\"command\":\"ls\"}");
+        reader.Answer("q1", "allow");
+        reader.Given("q1");
+        reader.Now += TypedMessage.Patience + 1;
+        var late = reader.Tick();
+        Assert.AreEqual(("uncertain", "not_confirmed"), (Status(late), Reason(late)));
+        Assert.AreEqual(0, reader.Tick().Results.Count, "it is said once");
+        Assert.AreEqual("asking", Reason(reader.Send("Hello")), "a message would answer what still stands there");
+        // Claude Code was gone when it was given.
+        reader.Looked(editor: true, ClaudeConversation.LooksAfterAnswer);
+        reader.Ask("q2", "Bash", "{\"command\":\"pwd\"}");
+        reader.Answer("q2", "allow", id: "a2");
+        var gone = reader.Given("q2", given: false);
+        Assert.AreEqual(("uncertain", "not_taken"), (Status(gone), Reason(gone)));
+        // What it allowed runs for long: the question left the screen, and that says it was taken.
+        reader.Ask("q3", "Bash", "{\"command\":\"sleep 9\"}");
+        reader.Answer("q3", "allow", id: "a3");
+        reader.Given("q3");
+        Assert.AreEqual(0, reader.Looked(editor: true, ClaudeConversation.LooksAfterAnswer - 1).Results.Count);
+        Assert.AreEqual("answered", Status(reader.Looked(editor: true)));
     }
 
     [TestMethod]
@@ -261,7 +368,7 @@ public sealed class ClaudeConversationTests
         Assert.AreEqual(("uncertain", "pasted_not_submitted"), (Status(asked), Reason(asked)));
         Assert.IsFalse(reader.Do(static (conversation, output) => Assert.IsFalse(conversation.Sends("c1"))).Results.Count > 0, "Enter is not pressed for it any more");
         // Once Enter was pressed, the question is one of the turn the message started.
-        reader.Hook("PostToolUse", "\"tool_name\":\"Bash\"");
+        reader.Answered("q1");
         reader.Typed(reader.Send("Again", id: "c2"));
         Assert.AreEqual(0, reader.Hook("PermissionRequest", Permission("ls"), question: "q2").Results.Count);
     }
@@ -278,12 +385,60 @@ public sealed class ClaudeConversationTests
         Assert.AreEqual(0, reader.Hook("PermissionRequest", Permission("ls"), question: "q1").Events.Count);
         Assert.IsFalse(reader.Do(static (conversation, _) => Assert.IsFalse(conversation.Asks("q1"))).Events.Count > 0);
         Assert.AreEqual("/t/s2.jsonl", reader.Transcript);
-        // Resuming it is what brings it back.
-        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(reader.Hook("SessionStart", "\"source\":\"resume\"")));
+        // Resuming it, once the other one said that it ended, is what brings it back.
+        reader.Hook("SessionEnd", "\"reason\":\"resume\"", session: "s2");
+        CollectionAssert.AreEqual(new[] { "open" }, Types(reader.Hook("SessionStart", "\"source\":\"resume\"")));
         Assert.AreEqual("/t/s1.jsonl", reader.Transcript);
         // Something was told of a session before its start was: the start opens it no second time.
         reader.Hook("UserPromptSubmit", "\"prompt\":\"Hi\"", session: "s3");
         Assert.AreEqual(0, reader.Hook("SessionStart", "\"source\":\"clear\"", session: "s3").Events.Count);
+    }
+
+    [TestMethod]
+    public void AResumeThatIsToldWhileAnotherSessionIsOpenIsBelievedOnceSomethingSaysSo()
+    {
+        // The start was told late: the session that was opened after it goes on.
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Hook("SessionStart", "\"source\":\"clear\"", session: "s2");
+        CollectionAssert.AreEqual(new[] { "closing" }, Types(reader.Hook("SessionStart", "\"source\":\"resume\"")), "nothing is sent to either");
+        Assert.AreEqual("stale", Reason(reader.Send("Hello", epoch: 2)));
+        CollectionAssert.AreEqual(new[] { "open", "state" }, Types(reader.Hook("UserPromptSubmit", "\"prompt\":\"Hi\"", session: "s2")));
+        Assert.AreEqual("/t/s2.jsonl", reader.Transcript);
+        // It takes a prompt, or the other one ends: it is the one Console shows.
+        reader.Hook("SessionStart", "\"source\":\"resume\"");
+        Assert.AreEqual("open", Types(reader.Hook("UserPromptSubmit", "\"prompt\":\"Hi\""))[0]);
+        Assert.AreEqual("/t/s1.jsonl", reader.Transcript);
+        reader.Hook("SessionStart", "\"source\":\"resume\"", session: "s2");
+        CollectionAssert.AreEqual(new[] { "open" }, Types(reader.Hook("SessionEnd", "\"reason\":\"resume\"")));
+        Assert.AreEqual("/t/s2.jsonl", reader.Transcript);
+    }
+
+    [TestMethod]
+    public void ASessionThatWasLeftLongAgoIsStillKnownToBeLeft()
+    {
+        var reader = new Reader();
+        for (var number = 0; number < 4200; number++) reader.Hook("SessionStart", "\"source\":\"clear\"", session: "n" + number);
+        // The first is remembered; one that came when as many were as are kept is not, and is not believed either.
+        foreach (var left in new[] { "n0", "n4150" }) Assert.AreEqual(0, reader.Hook("Stop", session: left).Events.Count);
+        Assert.AreEqual("/t/n4199.jsonl", reader.Transcript);
+    }
+
+    [TestMethod]
+    public void AnAnswerThatIsInTheRecordAlreadyIsNotShownASecondTime()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Hook("UserPromptSubmit", "\"prompt\":\"Tell me\"");
+        // The record is read after the line was written and before the hook that shows it.
+        reader.Record(User("u-0", "Earlier"), Assistant("a-0", "hello"), User("u-1", "Tell me"), Assistant("a-1", "hello"));
+        Assert.AreEqual(0, reader.Hook("MessageDisplay", Display("m1", 0, "hello", final: true)).Events.Count);
+        // The same words again are another answer, and so are those of an earlier turn.
+        Assert.AreEqual("message_start", Types(reader.Hook("MessageDisplay", Display("m2", 0, "hello", final: true))).Single());
+        reader.Hook("Stop");
+        reader.Record(Assistant("a-1", "hello"), User("u-2", "More"));
+        reader.Hook("UserPromptSubmit", "\"prompt\":\"More\"");
+        CollectionAssert.Contains(Types(reader.Hook("MessageDisplay", Display("m3", 0, "hello", final: true))), "message_start");
     }
 
     [TestMethod]
@@ -323,15 +478,22 @@ public sealed class ClaudeConversationTests
     {
         var reader = new Reader();
         reader.Hook("SessionStart");
+        var calls = 0;
         JsonNode? Ask(string input, string tool = "Write")
         {
-            var state = reader.Hook("PermissionRequest", "\"tool_name\":\"" + tool + "\",\"tool_input\":" + input, question: "q1").Events.Last();
+            var state = reader.Ask("q1", tool, input, call: "t" + ++calls).Events.Last();
             Assert.IsTrue(state["asking"]!.GetValue<bool>());
             reader.Answered("q1");
+            reader.Hook("PostToolUse", "\"tool_name\":\"" + tool + "\",\"tool_use_id\":\"t" + calls + "\"");
             return state["question"];
         }
-        Assert.AreEqual("file_path: /work/a\ncontent:\none\ntwo", Ask("{\"file_path\":\"/work/a\",\"content\":\"one\\ntwo\"}")!["text"]!.GetValue<string>());
-        Assert.AreEqual("ls\ndangerouslyDisableSandbox: true", Ask("{\"dangerouslyDisableSandbox\":true,\"command\":\"ls\"}", "Bash")!["text"]!.GetValue<string>());
+        string Text(string input) => Ask(input, "Bash")!["text"]!.GetValue<string>();
+        // Two calls that are not the same are not shown the same.
+        Assert.AreNotEqual(Text("{\"command\":\"echo hi\\ndescription: test\"}"), Text("{\"command\":\"echo hi\",\"description\":\"test\"}"));
+        Assert.AreNotEqual(Text("{\"command\":\"a\",\"x\":\"true\"}"), Text("{\"command\":\"a\",\"x\":true}"));
+        Assert.IsNull(Ask("{\"command\":\"ls \\u202egnp\"}", "Bash"), "a letter that turns the others around");
+        Assert.AreEqual("file_path: /work/a\ncontent:\n  one\n  two", Ask("{\"file_path\":\"/work/a\",\"content\":\"one\\ntwo\"}")!["text"]!.GetValue<string>());
+        Assert.AreEqual("$ ls\ndangerouslyDisableSandbox: true", Ask("{\"dangerouslyDisableSandbox\":true,\"command\":\"ls\"}", "Bash")!["text"]!.GetValue<string>());
         Assert.IsNull(Ask("{\"command\":\"" + new string('x', TerminalAgent.MaximumQuestionText + 1) + "\"}", "Bash"), "what cannot be shown whole is answered in Console");
         Assert.IsNull(Ask("{}"), "nothing says what would be allowed");
         var option = new string('y', TerminalAgent.MaximumOptionText + 1);
@@ -343,31 +505,36 @@ public sealed class ClaudeConversationTests
     {
         var reader = new Reader();
         reader.Hook("SessionStart");
-        var asked = reader.Hook("PermissionRequest", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rm -r build\",\"description\":\"clean\"}", question: "q1");
+        var asked = reader.Ask("q1", "Bash", "{\"command\":\"rm -r build\",\"description\":\"clean\"}");
         var shown = asked.Events.Single()["question"]!;
-        Assert.AreEqual(("q1", "permission", "Bash", "rm -r build\ndescription: clean"), (shown["id"]!.GetValue<string>(), shown["kind"]!.GetValue<string>(), shown["title"]!.GetValue<string>(), shown["text"]!.GetValue<string>()));
+        Assert.AreEqual(("q1", "permission", "Bash", "$ rm -r build\ndescription: clean"), (shown["id"]!.GetValue<string>(), shown["kind"]!.GetValue<string>(), shown["title"]!.GetValue<string>(), shown["text"]!.GetValue<string>()));
         // A second tool asks meanwhile: Console shows the first one first, and so does Chat.
-        var second = reader.Hook("PermissionRequest", "\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"/work/a.txt\"}", question: "q2");
+        var second = reader.Ask("q2", "Write", "{\"file_path\":\"/work/a.txt\"}");
         Assert.AreEqual(0, second.Events.Count, "what is shown did not change");
         Assert.AreEqual("not_asked", Reason(reader.Answer("q2", "allow")), "only the question that is shown");
         Assert.AreEqual("invalid", Reason(reader.Answer("q1", "maybe", id: "a2")));
 
         var denied = reader.Answer("q1", "deny", id: "a3");
-        Assert.AreEqual((0, "a3"), (denied.Results.Count, denied.Decisions.Single().Command), "the link says so once the hook was answered");
+        Assert.AreEqual(0, denied.Results.Count, "what came of it is known later");
         Assert.AreEqual("q1", denied.Decisions.Single().Question);
         Assert.AreEqual("deny", denied.Decisions.Single().Decision["behavior"]!.GetValue<string>());
-        Assert.AreEqual("q2", denied.Events.Single()["question"]!["id"]!.GetValue<string>(), "the next question is shown");
+        Assert.IsNull(denied.Events.Single()["question"], "nothing to press until Console shows the next one");
         Assert.AreEqual("not_asked", Reason(reader.Answer("q1", "allow", id: "a4")), "nothing is answered twice");
+        reader.Given("q1");
+        var over = reader.Lines(Result("call-q1", failed: true, "reject"));
+        Assert.AreEqual("answered", Status(over));
+        Assert.AreEqual("q2", over.Events.Last()["question"]!["id"]!.GetValue<string>(), "the next question is shown");
         var allowed = reader.Answer("q2", "allow", id: "a5");
         Assert.AreEqual("allow", allowed.Decisions.Single().Decision["behavior"]!.GetValue<string>());
         Assert.IsNull(allowed.Decisions.Single().Decision["updatedInput"]);
-        Assert.IsFalse(allowed.Events.Single()["asking"]!.GetValue<bool>());
+        reader.Given("q2");
+        Assert.AreEqual("answered", Status(reader.Hook("PostToolUse", "\"tool_name\":\"Write\",\"tool_use_id\":\"call-q2\"")));
 
         // One question with one choice: the answer is the option, given back with what was asked.
         const string questions = "\"questions\":[{\"question\":\"Which color?\",\"header\":\"Color\",\"multiSelect\":false,\"options\":[{\"label\":\"Red\",\"description\":\"warm\"},{\"label\":\"Blue\",\"description\":\"cool\"}]}]";
-        var choice = reader.Hook("PermissionRequest", "\"tool_name\":\"AskUserQuestion\",\"tool_input\":{" + questions + "}", question: "q3").Events.Single()["question"]!;
+        var choice = reader.Ask("q3", "AskUserQuestion", "{" + questions + "}").Events.Last()["question"]!;
         Assert.AreEqual(("choice", "Color", "Which color?"), (choice["kind"]!.GetValue<string>(), choice["title"]!.GetValue<string>(), choice["text"]!.GetValue<string>()));
-        CollectionAssert.AreEqual(new[] { "Red", "Blue" }, choice["options"]!.AsArray().Select(static option => option!["label"]!.GetValue<string>()).ToArray());
+        CollectionAssert.AreEqual(new[] { "o0 Red warm", "o1 Blue cool" }, choice["options"]!.AsArray().Select(static option => $"{option!["id"]} {option["label"]} {option["description"]}").ToArray());
         Assert.AreEqual("invalid", Reason(reader.Answer("q3", "Blue", id: "a7")), "an option is named, not worded");
         var chosen = reader.Answer("q3", "o1", id: "a6").Decisions.Single().Decision;
         Assert.AreEqual("allow", chosen["behavior"]!.GetValue<string>());
@@ -375,9 +542,11 @@ public sealed class ClaudeConversationTests
         Assert.AreEqual("Which color?", chosen["updatedInput"]!["questions"]![0]!["question"]!.GetValue<string>());
 
         // Several questions at once, several answers to one, or a plan to approve: answered in Console only.
-        foreach (var input in new[] { "\"tool_name\":\"AskUserQuestion\",\"tool_input\":{" + questions.Replace("\"multiSelect\":false", "\"multiSelect\":true") + "}", "\"tool_name\":\"ExitPlanMode\",\"tool_input\":{\"plan\":\"p\"}" })
+        reader.Given("q3");
+        reader.Looked(editor: true, ClaudeConversation.LooksAfterAnswer);
+        foreach (var (tool, input) in new[] { ("AskUserQuestion", "{" + questions.Replace("\"multiSelect\":false", "\"multiSelect\":true") + "}"), ("AskUserQuestion", "{" + questions.Replace("Blue", "red ").Replace("Red", "red") + "}"), ("ExitPlanMode", "{\"plan\":\"p\"}") })
         {
-            var console = reader.Hook("PermissionRequest", input, question: "q9").Events.Single();
+            var console = reader.Ask("q9", tool, input).Events.Last();
             Assert.IsTrue(console["asking"]!.GetValue<bool>());
             Assert.IsNull(console["question"]);
             Assert.AreEqual("not_asked", Reason(reader.Answer("q9", "allow", id: "a9")));
@@ -394,7 +563,7 @@ public sealed class ClaudeConversationTests
         var menu = reader.Send("/model");
         Assert.AreEqual(0, menu.Results.Count, "it is in Console once Console shows it");
         Assert.AreEqual(("/model", false), (menu.Typed!.Text, menu.Typed.Enter));
-        Assert.AreEqual("console", Status(reader.Do(static (conversation, output) => conversation.End("console", null, output))));
+        reader.Do(static (conversation, output) => conversation.End("console", null, output));
         var template = reader.Send("/quokka penguin", id: "c2");
         Assert.AreEqual(("/quokka penguin", true), (template.Typed!.Text, template.Typed.Enter));
         reader.Typed(template);
@@ -473,6 +642,9 @@ public sealed class ClaudeConversationTests
     [TestMethod]
     [DataRow("\n\n<pasted_content id=\"17b9\">\none\n\n<two>\n</pasted_content id=\"17b9\">\n", "one\n\n<two>")]
     [DataRow("Explain: \n\n<pasted_content id=\"a\">\none\n</pasted_content id=\"b\">\n</pasted_content id=\"a\">\n twice", "Explain: one\n</pasted_content id=\"b\">\n twice")]
+    [DataRow("<pasted_content id=\">\nis no opening", "<pasted_content id=\">\nis no opening")]
+    [DataRow("a <pasted_content id=\"a\">\none\n</pasted_content id=\"a\">", "a <pasted_content id=\"a\">\none\n</pasted_content id=\"a\">")]
+    [DataRow("<pasted_content id=\"1\">\none\n</pasted_content id=\"1\">\n\n<pasted_content id=\"2\">\ntwo\n</pasted_content id=\"2\">", "onetwo")]
     [DataRow("What is <pasted_content id=\"a\">\nfor?", "What is <pasted_content id=\"a\">\nfor?")]
     public void ALongPasteIsTheMessageThatWasSentWithoutTheLinesPutAroundIt(string recorded, string written)
     {

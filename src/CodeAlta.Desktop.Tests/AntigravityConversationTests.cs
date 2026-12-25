@@ -18,6 +18,8 @@ public sealed class AntigravityConversationTests
         private readonly AntigravityConversation _conversation;
         public long Now = 1000;
         public HashSet<string> Commands { get; } = new(StringComparer.Ordinal);
+        /// <summary>The trajectory the next updates name; by default the one of the conversation.</summary>
+        public string? Trajectory;
 
         public Reader() => _conversation = new AntigravityConversation(() => Now);
 
@@ -25,7 +27,7 @@ public sealed class AntigravityConversationTests
 
         public AntigravityOutput Update(string conversation, bool running, params (int Index, JsonObject Step)[] steps)
         {
-            var update = new JsonObject { ["conversationId"] = conversation, ["trajectoryId"] = "t-" + conversation, ["status"] = running ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE" };
+            var update = new JsonObject { ["conversationId"] = conversation, ["trajectoryId"] = Trajectory ?? "t-" + conversation, ["status"] = running ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_IDLE" };
             if (steps.Length > 0)
             {
                 var indices = new JsonArray([.. steps.Select(static step => (JsonNode)step.Index)]);
@@ -43,9 +45,9 @@ public sealed class AntigravityConversationTests
         public AntigravityOutput Branch(string id = "b1", long epoch = 1, int count = 100)
             => Read(new JsonObject { ["id"] = id, ["type"] = "branch", ["epoch"] = epoch, ["count"] = count }, (element, output) => _conversation.Begin(element, true, Commands, output));
 
-        public AntigravityOutput Told(string state, string? conversation = "c1", bool pending = false)
+        public AntigravityOutput Told(string state, string? conversation = "c1", bool pending = false, string file = "transcript.jsonl")
         {
-            var told = new JsonObject { ["conversation_id"] = conversation ?? string.Empty, ["transcript_path"] = Path.Combine(Path.GetTempPath(), "brain", conversation ?? string.Empty, "transcript.jsonl"), ["agent_state"] = state, ["version"] = "9.9.9" };
+            var told = new JsonObject { ["conversation_id"] = conversation ?? string.Empty, ["transcript_path"] = Path.Combine(Path.GetTempPath(), "brain", conversation ?? string.Empty, file), ["agent_state"] = state, ["version"] = "9.9.9" };
             if (pending) told["tool_confirmation_pending"] = true;
             return Read(told, _conversation.Told);
         }
@@ -54,12 +56,13 @@ public sealed class AntigravityConversationTests
 
         public string? Transcript => _conversation.Transcript;
 
-        /// <summary>The message on its way was pasted and Enter was pressed; then the editor let go of it.</summary>
-        public AntigravityOutput Entered()
-        {
-            _conversation.Entered();
-            return Do(_conversation.Taken);
-        }
+        /// <summary>The message on its way was pasted and Enter was pressed.</summary>
+        public void Entered() => _conversation.Entered();
+
+        /// <summary>The interface shows the message among those it keeps for later.</summary>
+        public AntigravityOutput Queued() => Do(_conversation.Queued);
+
+        public bool Answers(string command) => _conversation.Answers(command);
 
         public AntigravityOutput Answered(string command, string status) => Do(output => _conversation.Answered(command, status, output));
 
@@ -199,7 +202,7 @@ public sealed class AntigravityConversationTests
         CollectionAssert.AreEqual(new[] { "open" }, Types(opened));
         Assert.AreEqual("ok", Status(reader.Branch()));
         reader.Send("hello");
-        Assert.AreEqual(0, reader.Entered().Results.Count);
+        reader.Entered();
         // The conversation the prompt made is published as what it is, and the message is still waited for.
         var appeared = reader.Shown("c1");
         CollectionAssert.AreEqual(new[] { "open" }, Types(appeared));
@@ -268,9 +271,12 @@ public sealed class AntigravityConversationTests
         var delivered = reader.Update("c1", true, (2, User("two\nlines[201~")));
         Assert.AreEqual(("c1", "delivered"), (delivered.Results.Single().Command, Status(delivered)));
 
-        // While it works, the interface keeps the message for later and shows no step: that is all that is known.
+        // While it works, the interface keeps the message for later and shows no step: it says so in its list.
         Assert.AreEqual(0, reader.Send("later", id: "c3").Results.Count);
-        var queued = reader.Entered();
+        Assert.AreEqual(0, reader.Queued().Results.Count, "one that was there before Enter is another one");
+        reader.Entered();
+        Assert.AreEqual(0, reader.Update("c1", true).Results.Count);
+        var queued = reader.Queued();
         Assert.AreEqual(("c3", "queued"), (queued.Results.Single().Command, Status(queued)));
     }
 
@@ -304,8 +310,9 @@ public sealed class AntigravityConversationTests
         var sent = reader.Send("/plan tidy", id: "c2");
         Assert.AreEqual(("/plan tidy", true), (sent.Typed!.Text, sent.Typed.Enter));
         reader.Entered();
-        // Its step does not say what was typed: the turn that starts is what delivers it.
-        var started = reader.Update("c1", true);
+        // That the agent works, or that something else was said, is not that it took this one.
+        Assert.AreEqual(0, reader.Update("c1", true, (0, User("/other"))).Results.Count);
+        var started = reader.Update("c1", true, (1, User("/plan tidy")));
         Assert.AreEqual(("c2", "delivered"), (started.Results.Single().Command, Status(started)));
     }
 
@@ -320,7 +327,7 @@ public sealed class AntigravityConversationTests
         var question = state["question"]!["id"]!.GetValue<string>();
         Assert.AreEqual("permission", state["question"]!["kind"]!.GetValue<string>());
         Assert.AreEqual("run_command", state["question"]!["title"]!.GetValue<string>());
-        Assert.AreEqual("echo ok\nWaitMsBeforeAsync: 5000", state["question"]!["text"]!.GetValue<string>(), "everything the call is given");
+        Assert.AreEqual("$ echo ok\nWaitMsBeforeAsync: 5000", state["question"]!["text"]!.GetValue<string>(), "everything the call is given");
 
         Assert.AreEqual("asking", Reason(reader.Send("hello")));
         Assert.AreEqual("not_asked", Reason(reader.Answer("s9", "allow")));
@@ -328,10 +335,8 @@ public sealed class AntigravityConversationTests
         var allowed = reader.Answer(question, "allow");
         Assert.AreEqual(0, allowed.Results.Count);
         Assert.AreEqual("{\"cascadeId\":\"c1\",\"interaction\":{\"trajectoryId\":\"t-c1\",\"stepIndex\":1,\"permission\":{\"allow\":true}}}", allowed.Interactions.Single().Interaction.ToJsonString());
-        // One answer: a second one is given to nothing, also when nobody knows what became of the first.
+        // One answer: a second one is given to nothing.
         Assert.IsNull(allowed.Events.Single()["question"]);
-        Assert.AreEqual("not_asked", Reason(reader.Answer(question, "deny", id: "a2")));
-        Assert.AreEqual("uncertain", Status(reader.Answered("a1", "uncertain")));
         Assert.AreEqual("not_asked", Reason(reader.Answer(question, "deny", id: "a2")));
         // Only the server turning it down makes it a question again.
         var refused = reader.Answered("a1", "refused");
@@ -361,7 +366,7 @@ public sealed class AntigravityConversationTests
         var question = asked.Events.Last()["question"]!;
         Assert.AreEqual("choice", question["kind"]!.GetValue<string>());
         Assert.AreEqual("Pick one?", question["text"]!.GetValue<string>());
-        Assert.AreEqual("[{\"id\":\"o0\",\"label\":\"red\"},{\"id\":\"o1\",\"label\":\"blue\"}]", question["options"]!.ToJsonString());
+        CollectionAssert.AreEqual(new[] { "o0:red", "o1:blue" }, question["options"]!.AsArray().Select(static option => option!["id"]!.GetValue<string>() + ":" + option["label"]!.GetValue<string>()).ToArray());
         var named = question["id"]!.GetValue<string>();
         Assert.AreEqual("invalid", Reason(reader.Answer(named, "blue")));
         var answered = reader.Answer(named, "o1").Interactions.Single().Interaction["interaction"]!;
@@ -374,6 +379,97 @@ public sealed class AntigravityConversationTests
         Assert.IsTrue(several["asking"]!.GetValue<bool>());
         Assert.IsNull(several["question"]);
         Assert.AreEqual("not_asked", Reason(other.Answer("s0", "blue")));
+    }
+
+    private static JsonObject Answered(JsonObject response, string status = Done)
+    {
+        var step = Tool(status, "CORTEX_STEP_TYPE_RUN_COMMAND");
+        step["completedInteractions"] = new JsonArray(new JsonObject { ["response"] = response });
+        return step;
+    }
+
+    [TestMethod]
+    [DataRow("allow", true, "answered", null)]
+    [DataRow("allow", false, "refused", "answered_in_console")]
+    [DataRow("deny", false, "answered", null)]
+    [DataRow("deny", true, "refused", "answered_in_console")]
+    public void WhatBecameOfAnAnswerIsWhatItsStepSaysNotThatTheServerTookIt(string answer, bool allowed, string status, string? reason)
+    {
+        // Either can be told first.
+        foreach (var stepFirst in new[] { false, true })
+        {
+            var reader = Open();
+            var question = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission()))).Events.Last()["question"]!["id"]!.GetValue<string>();
+            Assert.IsTrue(reader.Answer(question, answer).Interactions.Count == 1 && reader.Answers("a1"));
+            var response = new JsonObject { ["permission"] = allowed ? new JsonObject { ["allow"] = true } : new JsonObject() };
+            var first = stepFirst ? reader.Update("c1", true, (0, Answered(response))) : reader.Answered("a1", "taken");
+            Assert.AreEqual(0, first.Results.Count);
+            Assert.AreEqual(!stepFirst, reader.Answers("a1"), "a step that asks no more is not answered");
+            var last = stepFirst ? reader.Answered("a1", "taken") : reader.Update("c1", true, (0, Answered(response)));
+            Assert.AreEqual((status, reason), (Status(last), Reason(last)));
+        }
+        // The server took it, and the step goes on asking.
+        var stuck = Open();
+        var asked = stuck.Update("c1", true, (0, Tool(Waiting, interaction: Permission()))).Events.Last()["question"]!["id"]!.GetValue<string>();
+        stuck.Answer(asked, answer);
+        stuck.Answered("a1", "taken");
+        stuck.Now += TypedMessage.Patience + 1;
+        var late = stuck.Tick();
+        Assert.AreEqual(("uncertain", "not_confirmed"), (Status(late), Reason(late)));
+        Assert.AreEqual(0, stuck.Tick().Results.Count, "it is said once");
+        Assert.AreEqual("not_asked", Reason(stuck.Answer(asked, answer, id: "a2")));
+    }
+
+    [TestMethod]
+    public void AQuestionIsNotAnsweredASecondTimeAfterTheStreamStartedAgain()
+    {
+        var reader = Open();
+        var question = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission()))).Events.Last()["question"]!["id"]!.GetValue<string>();
+        reader.Answer(question, "allow");
+        Assert.AreEqual("uncertain", Status(reader.Answered("a1", "uncertain")));
+        reader.Lost();
+        reader.Reopen();
+        // The same step, with its fields in another order.
+        var again = Tool(Waiting, interaction: new JsonObject { ["permission"] = new JsonObject { ["resource"] = new JsonObject { ["target"] = "echo ok", ["action"] = "command" } } });
+        var state = reader.Update("c1", true, (0, again)).Events.Last();
+        Assert.IsTrue(state["asking"]!.GetValue<bool>());
+        Assert.IsNull(state["question"], "there is nothing to press for what may have been answered");
+        foreach (var id in new[] { question, "s0-2" }) Assert.AreEqual(0, reader.Answer(id, "allow", id: "a2", epoch: 3).Interactions.Count + reader.Answer(id, "allow", id: "a2", epoch: 2).Interactions.Count);
+
+        // Another call in the same place is another question.
+        var other = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"rm -r .\"}"))).Events.Last();
+        Assert.IsNotNull(other["question"]);
+    }
+
+    [TestMethod]
+    public void AnAnswerIsForTheTrajectoryItsQuestionWasAskedIn()
+    {
+        var reader = Open();
+        var question = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission()))).Events.Last()["question"]!["id"]!.GetValue<string>();
+        reader.Trajectory = "t-other";
+        var moved = reader.Update("c1", true).Events.Last();
+        Assert.IsFalse(moved["asking"]!.GetValue<bool>());
+        var late = reader.Answer(question, "allow");
+        Assert.AreEqual(("not_asked", 0), (Reason(late), late.Interactions.Count));
+        // What was answered and not sent yet no longer answers anything.
+        var next = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission()))).Events.Last()["question"]!["id"]!.GetValue<string>();
+        Assert.AreEqual("t-other", reader.Answer(next, "allow", id: "a2").Interactions.Single().Interaction["interaction"]!["trajectoryId"]!.GetValue<string>());
+        reader.Trajectory = null;
+        reader.Update("c1", true);
+        Assert.IsFalse(reader.Answers("a2"));
+    }
+
+    [TestMethod]
+    public void AChoiceThatCannotBeToldApartOrShownWholeIsLeftToConsole()
+    {
+        static JsonNode? Shown(JsonObject step) => Open().Update("c1", true, (0, step)).Events.Last()["question"];
+        var alike = Ask();
+        alike["askQuestion"]!["questions"]![0]!["options"]![1]!["text"] = " red";
+        Assert.IsNull(Shown(Tool(Waiting, "CORTEX_STEP_TYPE_ASK_QUESTION", alike, "ask_question", "{}")));
+        Assert.IsNull(Shown(Tool(Waiting, interaction: Permission(), arguments: new JsonObject { ["CommandLine"] = new string('x', TerminalAgent.MaximumQuestionText) }.ToJsonString())));
+        Assert.IsNull(Shown(Tool(Waiting, interaction: Permission(), arguments: "not json")));
+        // What is asked about something the call does not name is said too.
+        StringAssert.Contains(Shown(Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"ls\"}"))!["text"]!.GetValue<string>(), "resource: echo ok");
     }
 
     [TestMethod]
@@ -477,6 +573,12 @@ public sealed class AntigravityConversationTests
         // A state without a conversation, once there was one, leaves the conversation as it is.
         Assert.AreEqual(0, reader.Told("idle", conversation: null).Events.Count);
         StringAssert.Contains(reader.Transcript, "c2");
+        // The record of the same conversation in another file is another record.
+        reader.Lines(record: true, Request(0, "Before"));
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(reader.Told("idle", conversation: "c2", file: "moved.jsonl")));
+        StringAssert.EndsWith(reader.Transcript, "moved.jsonl");
+        reader.Branch(epoch: 3);
+        Assert.AreEqual(0, reader.Lines(record: true).Results.Single().Result["entries"]!.AsArray().Count);
     }
 
     [TestMethod]

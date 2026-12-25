@@ -187,7 +187,7 @@ internal sealed class TerminalAgentsService
         => new(agent.Adapter.Id, agent.Adapter.Name, state.Launch, checked((int)state.Generation), state.State, state.Linked, state.Consistent, state.SessionId, state.Model,
             state.ProcessId, state.ProcessStarted.ToString(System.Globalization.CultureInfo.InvariantCulture), state.More, checked((int)state.CommandsRevision),
             [.. agent.Adapter.Capabilities(state).Select(static capability => new TerminalAgentCapability(capability.Id, capability.State, capability.Reason))],
-            state.Question is { } question ? new TerminalAgentQuestion(question.Id, question.Kind, question.Title, question.Text, [.. question.Options.Select(static option => new TerminalAgentAnswerOption(option.Id, option.Label))]) : null);
+            state.Question is { } question ? new TerminalAgentQuestion(question.Id, question.Kind, question.Title, question.Text, [.. question.Options.Select(static option => new TerminalAgentAnswerOption(option.Id, option.Label, option.Description))]) : null);
 
     private string? Refuse(string? expectedEpoch)
         => _agents is null ? "unavailable" : string.Equals(expectedEpoch, _epoch, StringComparison.Ordinal) ? null : "stale_epoch";
@@ -281,7 +281,8 @@ internal sealed record TerminalAgentQuestion(string Id, string Kind, string Titl
 /// <summary>An answer of a choice.</summary>
 /// <param name="Id">What names it when it is chosen.</param>
 /// <param name="Label">What it says, as the agent words it.</param>
-internal sealed record TerminalAgentAnswerOption(string Id, string Label);
+/// <param name="Description">What the agent says it means, or nothing.</param>
+internal sealed record TerminalAgentAnswerOption(string Id, string Label, string Description);
 
 /// <summary>An answer to what an agent asks.</summary>
 /// <param name="ExpectedEpoch">The host epoch the page read.</param>
@@ -331,7 +332,7 @@ internal sealed record TerminalAgentSendRequest(string? ExpectedEpoch, string? T
 /// <summary>What came of a message.</summary>
 /// <param name="Status">
 /// <c>answered</c> (a question was answered), <c>delivered</c> (the agent started on it), <c>queued</c> (the agent keeps it for after what it does now), <c>refused</c>
-/// (nothing was sent), <c>uncertain</c> (nobody knows: it is not sent again), <c>failed</c>; or <c>unavailable</c>,
+/// (nothing was sent), <c>console</c> (it is in the editor of the agent, where the user sends it), <c>uncertain</c> (nobody knows: it is not sent again), <c>failed</c>; or <c>unavailable</c>,
 /// <c>stale_epoch</c>, <c>invalid</c>, <c>not_found</c>.
 /// </param>
 /// <param name="Reason">Why, as a short code.</param>

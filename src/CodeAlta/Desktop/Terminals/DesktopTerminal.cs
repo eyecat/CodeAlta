@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using CodeAlta.Core.Terminals;
 
@@ -76,7 +77,7 @@ internal sealed record TerminalScreenText(IReadOnlyList<string> Rows, int Cursor
 /// One terminal of the application: a program behind a pseudo-terminal, the text it shows, and what it wrote
 /// last for the windows that show it. It lives until it is closed, with or without a tab that shows it.
 /// </summary>
-internal sealed class DesktopTerminal : IDisposable
+internal sealed partial class DesktopTerminal : IDisposable
 {
     /// <summary>How many bytes of typed text can wait for a program that does not read its keyboard.</summary>
     internal const int MaximumPendingInput = 8 * 1024 * 1024;
@@ -84,13 +85,29 @@ internal sealed class DesktopTerminal : IDisposable
     internal const int MaximumTitleLength = 256;
     /// <summary>How long what is typed at the prompt of PowerShell waits at most for its line editor to read the keys.</summary>
     internal static readonly TimeSpan LineEditorPatience = TimeSpan.FromSeconds(2);
+    /// <summary>How long a text that depends on the screen waits at most for its turn to be written.</summary>
+    internal static readonly TimeSpan TurnPatience = TimeSpan.FromSeconds(5);
+
+    /// <summary>What waits for the program.</summary>
+    /// <param name="Data">What is written.</param>
+    /// <param name="Turn">For a text that is written on a condition: what is asked when its turn comes; null otherwise.</param>
+    private readonly record struct Input(byte[] Data, Turn? Turn);
+
+    private sealed class Turn(Func<bool> ready)
+    {
+        public readonly Func<bool> Ready = ready;
+        /// <summary>What was typed in the terminal when it was decided, this text included.</summary>
+        public long Typed;
+        /// <summary>Whether the text was written, once that was decided. Under the lock of the terminal.</summary>
+        public readonly TaskCompletionSource<bool> Decided = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     private readonly Lock _gate = new();
     private readonly TerminalDescription _description;
     private readonly PseudoTerminal _program;
     private readonly TerminalScreen _screen;
     private readonly TerminalHistory _history;
-    private readonly Channel<byte[]> _input = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Channel<Input> _input = Channel.CreateUnbounded<Input>(new UnboundedChannelOptions { SingleReader = true });
     private readonly Action<DesktopTerminal, bool> _changed;
     private readonly TimeProvider _time;
     private readonly DateTimeOffset _created;
@@ -105,6 +122,8 @@ internal sealed class DesktopTerminal : IDisposable
     private bool _running = true;
     private bool _attention;
     private bool _closing;
+    // What the program wrote was read and is not on the screen yet: the screen is not what the program shows.
+    private volatile bool _arrived;
     private int? _exitCode;
 
     /// <summary>Creates a terminal around a program that was just started.</summary>
@@ -201,12 +220,14 @@ internal sealed class DesktopTerminal : IDisposable
             _pendingInput += data.Length;
             if (!IsReport(text)) _typed++;
         }
-        return _input.Writer.TryWrite(data);
+        return _input.Writer.TryWrite(new Input(data, null));
     }
 
     /// <summary>
-    /// Sends text to the program only if its screen is what the caller expects at that moment, everything typed
-    /// before was given to it, and, after <paramref name="since"/>, nobody typed anything else.
+    /// Sends text to a program that asked to be told a paste from typing, only if its screen is what the caller
+    /// expects, everything typed before was given to it, and, after <paramref name="since"/>, nobody typed anything
+    /// else. All of it is asked when the text is about to be written, not when it is queued. What the program does
+    /// with its screen after that is not known here: nothing makes its answer and a key one step.
     /// </summary>
     /// <param name="text">What the keyboard sends; empty to only look.</param>
     /// <param name="since">What an earlier call gave as <paramref name="typed"/>, or null.</param>
@@ -218,21 +239,35 @@ internal sealed class DesktopTerminal : IDisposable
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(ready);
         var data = Encoding.UTF8.GetBytes(text);
+        Turn turn;
         lock (_gate)
         {
             typed = _typed;
-            if (!_running || _pendingInput > 0 || data.Length > MaximumPendingInput || (since is { } count && count != _typed) || !ready(ReadScreen())) return false;
+            var expected = since ?? _typed;
+            bool Ready() => _running && !_arrived && _typed == expected && _screen.Has(2004) && ready(ReadScreen());
+            if (_pendingInput > 0 || data.Length > MaximumPendingInput || !Ready()) return false;
             if (data.Length == 0) return true;
+            turn = new Turn(Ready);
+            if (!_input.Writer.TryWrite(new Input(data, turn))) return false;
             _pendingInput += data.Length;
-            typed = ++_typed;
-            return _input.Writer.TryWrite(data);
+        }
+        // Nothing waits before it, so its turn comes at once, unless the program is gone.
+        var decided = turn.Decided.Task.Wait(TurnPatience);
+        lock (_gate)
+        {
+            if (!decided) turn.Decided.TrySetResult(false);
+            var written = turn.Decided.Task.Result;
+            typed = written ? turn.Typed : _typed;
+            return written;
         }
     }
 
-    // What a terminal answers or tells a program by itself (its cursor, its colors, its focus, the mouse over it) is
-    // written as its keyboard is, and is nothing the user typed.
-    private static bool IsReport(string text)
-        => text.Length > 2 && text[0] == '\u001b' && (text[1] is ']' or 'P' || (text[1] == '[' && (text[2] is '<' or 'M' or '?' || text[^1] is 'I' or 'O' or 'R' or 'c' or 'n' or 't')));
+    // What a terminal answers or tells a program by itself (its cursor, its colors, its focus, the mouse that moves over
+    // it) is written as its keyboard is, and is nothing the user typed. A button of the mouse is.
+    private static bool IsReport(string text) => text.Length > 2 && text[0] == '\u001b' && ReportOnly().IsMatch(text);
+
+    [GeneratedRegex(@"\A(?:\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\|\x1b\[[?>]?[\d;]*[Rcnt]|\x1b\[\??[\d;]*\$y|\x1b\[\?[\d;]*u|\x1b\[[IO]|\x1b\[<35;\d+;\d+M|\x1b\[MC..)+\z", RegexOptions.Singleline)]
+    private static partial Regex ReportOnly();
 
     /// <summary>Gives the screen another size.</summary>
     public void Resize(int columns, int rows)
@@ -496,8 +531,10 @@ internal sealed class DesktopTerminal : IDisposable
         {
             while (_program.Read(bytes) is var read and > 0)
             {
+                _arrived = true;
                 var count = decoder.GetChars(bytes, 0, read, characters, 0, flush: false);
                 if (count > 0) Accept(characters.AsSpan(0, count));
+                else _arrived = false;
             }
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException)
@@ -513,18 +550,21 @@ internal sealed class DesktopTerminal : IDisposable
     private void Accept(ReadOnlySpan<char> text)
     {
         bool listed;
-        string[] answers;
         lock (_gate)
         {
             _lastOutput = _time.GetTimestamp();
             _screen.Write(text);
+            _arrived = false;
             _history.Append(text);
             if (_history.Full && _screen.AtRest) _history.Cut(_columns, _rows, _screen.Modes());
             (listed, _listed) = (_listed, false);
-            answers = _answers.Count == 0 ? [] : [.. _answers];
+            foreach (var answer in _answers)
+            {
+                var data = Encoding.UTF8.GetBytes(answer);
+                if (_input.Writer.TryWrite(new Input(data, null))) _pendingInput += data.Length;
+            }
             _answers.Clear();
         }
-        foreach (var answer in answers) _input.Writer.TryWrite(Encoding.UTF8.GetBytes(answer));
         _changed(this, listed);
     }
 
@@ -568,17 +608,32 @@ internal sealed class DesktopTerminal : IDisposable
         {
             while (_input.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
             {
-                while (_input.Reader.TryRead(out var data))
+                while (_input.Reader.TryRead(out var input))
                 {
                     AwaitTheLineEditor();
-                    _program.Write(data);
-                    lock (_gate) _pendingInput = Math.Max(0, _pendingInput - data.Length);
+                    if (IsDue(input.Turn)) _program.Write(input.Data);
+                    lock (_gate) _pendingInput -= input.Data.Length;
                 }
             }
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException)
         {
             // The program is gone.
+        }
+    }
+
+    // Whether what comes next is written: a text that depends on the screen is, when the screen is still the one it is for.
+    private bool IsDue(Turn? turn)
+    {
+        if (turn is null) return true;
+        lock (_gate)
+        {
+            // Whoever sent it no longer waits.
+            if (turn.Decided.Task.IsCompleted) return false;
+            var ready = turn.Ready();
+            if (ready) turn.Typed = ++_typed;
+            turn.Decided.SetResult(ready);
+            return ready;
         }
     }
 

@@ -66,6 +66,9 @@ internal sealed class CodexRelay : ITerminalAgentRelay
     /// <inheritdoc />
     public string Url { get; }
 
+    /// <inheritdoc />
+    public string? Folder => null;
+
     /// <summary>The process of the app-server of this launch.</summary>
     internal int ServerProcessId => _server.Id;
 

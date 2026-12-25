@@ -211,9 +211,10 @@ public sealed class DesktopTerminalAgentsTests
     }
 
     [TestMethod]
-    [DataRow("exec sleep 600", "An app-server that reads nothing")]
-    [DataRow("head -c 300000 /dev/zero | tr '\\0' a; exec sleep 600", "An app-server that writes a message without an end")]
-    public async Task AnAppServerThatSendsOrLeavesMoreThanIsReadEndsTheRelay(string behavior, string what)
+    [DataRow("exec sleep 600", 64, DisplayName = "An app-server that reads nothing")]
+    // As much as is read, without an end, and one more byte once it was sent something.
+    [DataRow("head -c 65536 /dev/zero | tr '\\0' a; IFS= read -r line; printf a; exec sleep 600", 1, DisplayName = "An app-server that writes a message without an end")]
+    public async Task AnAppServerThatSendsOrLeavesMoreThanIsReadEndsTheRelay(string behavior, int frames)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -232,18 +233,18 @@ public sealed class DesktopTerminalAgentsTests
             var server = int.Parse(File.ReadAllText(script + ".pid").Trim(), System.Globalization.CultureInfo.InvariantCulture);
             using var codex = new System.Net.WebSockets.ClientWebSocket();
             codex.Options.SetRequestHeader("Authorization", "Bearer token");
-            // More than waits to be written, to an app-server that takes none of it. The relay never waits for it,
-            // and may have ended already for what the app-server wrote.
+            // The relay never waits for an app-server that takes nothing: what waits for it is bounded.
             var frame = Encoding.UTF8.GetBytes("{\"method\":\"note\",\"params\":\"" + new string('x', 8 * 1024) + "\"}");
             try
             {
                 await codex.ConnectAsync(new Uri(relay.Url), CancellationToken.None).WithinAsync(TestTime.Seconds(30));
-                for (var sent = 0; sent < 64 && codex.State == System.Net.WebSockets.WebSocketState.Open; sent++)
+                await Task.Delay(TestTime.Milliseconds(500));
+                Assert.IsTrue(Running(server), "nothing is too much yet");
+                for (var sent = 0; sent < frames && codex.State == System.Net.WebSockets.WebSocketState.Open; sent++)
                     await codex.SendAsync(frame, System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None).WithinAsync(TestTime.Seconds(30));
             }
             catch (Exception exception) when (exception is System.Net.WebSockets.WebSocketException or IOException or InvalidOperationException) { }
             await WaitFor(() => !Running(server));
-            Assert.IsFalse(Running(server), what + " is ended.");
             // Ending it again waits for the same end.
             await relay.DisposeAsync().AsTask().WithinAsync(TestTime.Seconds(30));
         }
@@ -332,7 +333,12 @@ public sealed class DesktopTerminalAgentsTests
         const string rule = "────────────────────────────────────────", pasted = "\u001b[200~Hello\u001b[201~";
         void Editor(string text = "", char mark = '❯', int? column = null) => program.Show("\u001b[?2004h\u001b[H\u001b[2J" + rule + "\r\n" + mark + "\u00a0" + text + "\r\n" + rule + "\u001b[2;" + (column ?? 3 + text.Length) + "H");
         async Task<AgentSendResult> Send(string text = "Hello") => await agent.SendAsync(agent.State().Generation, text).WithinAsync(TestTime.Seconds(30));
-        async Task Shown(char mark, string text) => await WaitFor(() => terminal.ReadScreen().Rows[1].StartsWith(mark + "\u00a0" + text, StringComparison.Ordinal) || (text.Length == 0 && terminal.ReadScreen().Rows[1].Trim('\u00a0', ' ') == mark.ToString()));
+        async Task Shown(char mark, string text) => await WaitFor(() => terminal.ReadScreen() is var screen && screen.Rows[1].TrimEnd('\u00a0', ' ') == (mark + "\u00a0" + text).TrimEnd('\u00a0', ' ') && screen.CursorColumn == 2 + text.Length && screen.Rows[2].StartsWith(rule, StringComparison.Ordinal));
+        async Task Asks()
+        {
+            program.Show("\u001b[H\u001b[2J" + rule + "\r\n Bash command\r\n ❯ 1. Yes\u001b[3;2H");
+            await WaitFor(() => terminal.ReadScreen().Rows[1].StartsWith(" Bash command", StringComparison.Ordinal));
+        }
 
         // The shell mode of Claude Code runs what is typed. A line that was started there is not ours to send.
         Editor(mark: '!');
@@ -343,26 +349,28 @@ public sealed class DesktopTerminalAgentsTests
         Assert.AreEqual(new AgentSendResult("refused", "editor_in_use"), await Send());
         Assert.AreEqual(string.Empty, program.Typed, "nothing was written in either");
 
-        // With the cursor before it, such a line is only seen once the paste is beside it: Enter is not pressed.
+        // With the cursor before it, such a line is no hint of Claude Code either.
         Editor("unfinished", column: 3);
         await WaitFor(() => terminal.ReadScreen().CursorColumn == 2);
-        var beside = Send();
-        await WaitFor(() => program.Typed == pasted);
-        Editor("Hellounfinished", column: 8);
-        Assert.AreEqual(new AgentSendResult("uncertain", "pasted_not_submitted"), await beside);
+        Assert.AreEqual(new AgentSendResult("refused", "editor_in_use"), await Send());
+        Assert.AreEqual(string.Empty, program.Typed);
         // Somebody types between the paste and Enter.
         Editor();
         await Shown('❯', "");
         var interrupted = Send();
-        await WaitFor(() => program.Typed == pasted + pasted);
+        await WaitFor(() => program.Typed == pasted);
         terminal.Write("x");
         Editor("Hello");
         Assert.AreEqual(new AgentSendResult("uncertain", "pasted_not_submitted"), await interrupted);
-        // A command of the interface is only put in the editor. In a terminal of a few rows its menu hides the editor.
+        // A command of the interface is only put in the editor, and is there once Console shows it.
         Editor();
         await Shown('❯', "");
-        Assert.AreEqual(new AgentSendResult("console"), await Send("/model"));
+        var menu = Send("/model");
         await WaitFor(() => program.Typed.EndsWith("\u001b[200~/model\u001b[201~", StringComparison.Ordinal));
+        await Task.Delay(TestTime.Milliseconds(300));
+        Assert.IsFalse(menu.IsCompleted);
+        Editor("/model");
+        Assert.AreEqual(new AgentSendResult("console"), await menu);
         Assert.IsFalse(program.Typed.Contains('\r', StringComparison.Ordinal), "Enter was never pressed");
 
         var before = program.Typed.Length;
@@ -380,6 +388,7 @@ public sealed class DesktopTerminalAgentsTests
         Assert.AreEqual("working", agent.State().State);
 
         // A question is held while Console shows it; what the tool then did says it was answered.
+        await Asks();
         Assert.AreEqual(HttpStatusCode.OK, await Hook("PreToolUse", "\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\""));
         var asked = Hook("PermissionRequest", "\"tool_name\":\"Bash\"");
         await WaitFor(() => agent.State().State == "asking");
@@ -391,8 +400,9 @@ public sealed class DesktopTerminalAgentsTests
         await WaitFor(() => agent.State().State == "working");
 
         // A question Chat answers: the hook that was held is given the decision, and Claude Code closes the question in Console.
-        async Task<string> Asked()
+        async Task<string> Asked(string call)
         {
+            Assert.AreEqual(HttpStatusCode.OK, await Hook("PreToolUse", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"tool_use_id\":\"" + call + "\""));
             using var request = new HttpRequestMessage(HttpMethod.Post, url)
             {
                 Content = new StringContent("{\"hook_event_name\":\"PermissionRequest\",\"session_id\":\"s1\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}", Encoding.UTF8, "application/json"),
@@ -401,26 +411,31 @@ public sealed class DesktopTerminalAgentsTests
             using var response = await http.SendAsync(request).WithinAsync(TestTime.Seconds(30));
             return await response.Content.ReadAsStringAsync();
         }
-        var held = Asked();
-        await WaitFor(() => agent.State().Question is { Kind: "permission", Title: "Bash", Text: "ls" });
+        var held = Asked("t2");
+        await WaitFor(() => agent.State().Question is { Kind: "permission", Title: "Bash", Text: "$ ls" });
         var question = agent.State().Question!.Id;
         Assert.AreEqual("invalid", (await agent.AnswerAsync(generation, question, "perhaps").WithinAsync(TestTime.Seconds(30))).Reason);
         Assert.AreEqual("stale", (await agent.AnswerAsync(generation + 1, question, "allow").WithinAsync(TestTime.Seconds(30))).Reason);
-        Assert.AreEqual("answered", (await agent.AnswerAsync(generation, question, "allow").WithinAsync(TestTime.Seconds(30))).Status);
+        var allowing = agent.AnswerAsync(generation, question, "allow");
         using (var decided = JsonDocument.Parse(await held.WithinAsync(TestTime.Seconds(30))))
         {
             var output = decided.RootElement.GetProperty("hookSpecificOutput");
             Assert.AreEqual("PermissionRequest", output.GetProperty("hookEventName").GetString());
             Assert.AreEqual("allow", output.GetProperty("decision").GetProperty("behavior").GetString());
         }
+        // That the hook was answered is not that the answer counted: the tool that ran says so.
+        await Task.Delay(TestTime.Milliseconds(300));
+        Assert.IsFalse(allowing.IsCompleted);
+        Assert.IsTrue(agent.State() is { State: "asking", Question: null });
+        Assert.AreEqual(HttpStatusCode.OK, await Hook("PostToolUse", "\"tool_name\":\"Bash\",\"tool_use_id\":\"t2\""));
+        Assert.AreEqual("answered", (await allowing.WithinAsync(TestTime.Seconds(30))).Status);
         await WaitFor(() => agent.State() is { State: "working", Question: null });
         Assert.AreEqual("not_asked", (await agent.AnswerAsync(generation, question, "allow").WithinAsync(TestTime.Seconds(30))).Reason);
 
         // A question that was turned down in Console without a word is over once Console shows its editor again.
-        program.Show("\u001b[H\u001b[2J" + rule + "\r\n Bash command\r\n ❯ 1. Yes\u001b[3;2H");
-        var turned = Asked();
+        var turned = Asked("t3");
         await WaitFor(() => agent.State().State == "asking");
-        await Task.Delay(ClaudeLink.ReadPace * (ClaudeLink.LooksWithoutQuestion + 2));
+        await Task.Delay(ClaudeLink.ReadPace * (ClaudeConversation.LooksWithoutQuestion + 2));
         Assert.IsFalse(turned.IsCompleted, "Console still shows it");
         Editor();
         Assert.AreEqual("{}", await turned.WithinAsync(TestTime.Seconds(30)));
@@ -433,6 +448,105 @@ public sealed class DesktopTerminalAgentsTests
         // The files of the hooks go with the launch.
         fixture.Programs[^1].End(0);
         await WaitFor(() => !Directory.Exists(Path.GetDirectoryName(settings)));
+    }
+
+    [TestMethod]
+    public async Task ATranscriptThatDoesNotAnswerHoldsUpNoQuestionAndNoEnd()
+    {
+        await using var fixture = new Fixture();
+        var (terminal, _, _) = fixture.StartPi();
+        using var going = new ManualResetEventSlim();
+        var link = ClaudeLink.Start(fixture.Folder, "secret", null)!;
+        try
+        {
+            // The first hook is what starts the first reading, and nothing is read until the test says so.
+            link.Reading = () => going.Wait();
+            var agent = new TerminalAgent(terminal, new ClaudeTerminalAgentAdapter(), "0123456789abcdef", "secret", Environment.ProcessId, TimeProvider.System, static _ => 1000);
+            link.Bind(agent);
+            using var http = new HttpClient();
+            async Task<HttpStatusCode> Hook(string name, string fields)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, link.Url) { Content = new StringContent("{\"hook_event_name\":\"" + name + "\",\"session_id\":\"s1\",\"transcript_path\":" + JsonSerializer.Serialize(Path.Combine(fixture.Folder, "s1.jsonl")) + "," + fields + "}", Encoding.UTF8, "application/json") };
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "secret");
+                using var response = await http.SendAsync(request).WithinAsync(TestTime.Seconds(30));
+                return response.StatusCode;
+            }
+            Assert.AreEqual(HttpStatusCode.OK, await Hook("SessionStart", "\"source\":\"startup\""));
+            Assert.AreEqual(HttpStatusCode.OK, await Hook("PreToolUse", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"tool_use_id\":\"t1\""));
+            var asked = Hook("PermissionRequest", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}");
+            await WaitFor(() => agent.State() is { State: "asking", Question.Text: "$ ls" });
+            Assert.IsFalse(asked.IsCompleted);
+            await link.DisposeAsync().AsTask().WithinAsync(ClaudeLink.EndPatience * 2 + TestTime.Seconds(5));
+            try { await asked; }
+            catch (HttpRequestException) { /* The address is closed: Claude Code goes on without the hook. */ }
+            Assert.IsFalse(going.IsSet);
+        }
+        finally
+        {
+            going.Set();
+            await link.DisposeAsync();
+        }
+    }
+
+    // An agent whose relay takes as long to start as the test says, and whose folder can be kept from being deleted.
+    private sealed class SlowAdapter(string folder) : TerminalAgentAdapter, ITerminalAgentRelay
+    {
+        public readonly ManualResetEventSlim Going = new();
+        public readonly TaskCompletionSource Reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public volatile bool Ended;
+        public override string Id => "slow";
+        public override string Name => "Slow";
+        public override IReadOnlyList<string> Executables => ["slow"];
+        public override bool Links => true;
+        public string Url => "slow:";
+        public string? Folder => folder;
+        public override ITerminalAgentRelay? Relay(AgentLaunch launch)
+        {
+            Directory.CreateDirectory(folder);
+            Reached.TrySetResult();
+            Going.Wait();
+            return this;
+        }
+        public void Bind(TerminalAgent agent) { }
+        public override TerminalProgram Launch(AgentLaunch launch) => new(launch.Executable, [], new Dictionary<string, string?>());
+        public override IReadOnlyList<AgentCapability> Capabilities(AgentState state) => [];
+        public ValueTask DisposeAsync() { Ended = true; return ValueTask.CompletedTask; }
+    }
+
+    [TestMethod]
+    public async Task TheEndOfTheApplicationWaitsForAStartThatGoesOnAndForItsFiles()
+    {
+        await using var fixture = new Fixture();
+        var files = Path.Combine(fixture.Folder, "launch");
+        var adapter = new SlowAdapter(files);
+        var agents = new DesktopTerminalAgents(fixture.Terminals, fixture.Folder, [adapter], TimeProvider.System, static name => "/programs/" + name);
+        var request = new TerminalRequest("project", null, fixture.Folder, null, null, false);
+        var starting = Task.Run(() => agents.Start("slow", request));
+        await adapter.Reached.Task.WithinAsync(TestTime.Seconds(30));
+        // The terminals end first, as they do when the application exits: the program is then not started.
+        await fixture.Terminals.CloseAsync();
+        var ending = agents.DisposeAsync().AsTask();
+        await Task.Delay(TestTime.Milliseconds(300));
+        Assert.IsFalse(ending.IsCompleted, "what the start made is not known yet");
+        Assert.AreEqual(("exiting", null), agents.Start("slow", request));
+        // Something still holds a file of the launch when it is deleted.
+        if (!OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(Path.Combine(files, "held"));
+            File.WriteAllText(Path.Combine(files, "held", "agy.log"), "said");
+            File.SetUnixFileMode(Path.Combine(files, "held"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        adapter.Going.Set();
+        Assert.IsNull((await starting.WithinAsync(TestTime.Seconds(30))).Terminal);
+        await WaitFor(() => adapter.Ended);
+        if (!OperatingSystem.IsWindows())
+        {
+            await Task.Delay(300);
+            Assert.IsFalse(ending.IsCompleted);
+            File.SetUnixFileMode(Path.Combine(files, "held"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        await ending.WithinAsync(TestTime.Seconds(30));
+        Assert.IsFalse(Directory.Exists(files), "the files of a launch can hold what the user said");
     }
 
     [TestMethod]

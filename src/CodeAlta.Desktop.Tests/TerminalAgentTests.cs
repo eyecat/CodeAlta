@@ -23,13 +23,13 @@ public sealed class TerminalAgentTests
         private readonly DesktopTerminals _terminals;
         private long _sequence;
 
-        public Fixture()
+        public Fixture(TimeProvider? time = null)
         {
             var profiles = new TerminalProfiles(static name => name == "SHELL" ? "/shell/sh" : null, static path => path == "/shell/sh", static () => [], static _ => [], windows: false, mac: false);
             _terminals = new DesktopTerminals("1.2.3", profiles, _ => Program, TimeProvider.System);
             var (status, terminal) = _terminals.Create(new TerminalRequest("project", null, _folder.FullName, null, null, false));
             Assert.AreEqual("ok", status);
-            Agent = new TerminalAgent(terminal!, new PiTerminalAgentAdapter(), Launch, Token, Program.ProcessId, TimeProvider.System, _ => Started);
+            Agent = new TerminalAgent(terminal!, new PiTerminalAgentAdapter(), Launch, Token, Program.ProcessId, time ?? TimeProvider.System, _ => Started);
         }
 
         public FakeTerminalProgram Program { get; } = new();
@@ -219,6 +219,59 @@ public sealed class TerminalAgentTests
         var again = await fixture.Take("branch");
         agent.Result((string)again["id"]!, Json("{\"status\":\"ok\",\"entries\":[{\"id\":\"e1\",\"role\":\"user\",\"text\":\"question\"}]}"));
         await Until(() => agent.Read(0).Rows.Length == 1, "The rows of the second reading");
+    }
+
+    [TestMethod]
+    public async Task WhatIsLostWhileTheRecordIsReadIsReadAgain()
+    {
+        using var fixture = new Fixture();
+        await fixture.Open();
+        var generation = fixture.Agent.State().Generation;
+        fixture.Emit("{\"type\":\"lost\",\"epoch\":1}");
+        var first = await fixture.Take("branch");
+        fixture.Emit("{\"type\":\"lost\",\"epoch\":1}");
+        fixture.Agent.Result((string)first["id"]!, Json("{\"status\":\"ok\",\"entries\":[{\"id\":\"a\",\"role\":\"user\",\"text\":\"before the second loss\"}]}"));
+        var second = await fixture.Take("branch");
+        Assert.IsFalse(fixture.Agent.State().Consistent);
+        Assert.AreEqual("loading", (await fixture.Agent.SendAsync(generation, "hello")).Reason);
+        fixture.Agent.Result((string)second["id"]!, Json("{\"status\":\"ok\",\"entries\":[{\"id\":\"b\",\"role\":\"user\",\"text\":\"after it\"}]}"));
+        await Until(() => fixture.Agent.State().Consistent, "The rows after the second loss");
+        Assert.AreEqual("after it", fixture.Agent.Read(0).Rows.Single().Text);
+    }
+
+    [TestMethod]
+    public async Task WhatTheAgentDoesNotTakeInTimeIsNeverGivenToItAndDoesNotPileUp()
+    {
+        var clock = new SpeechTestClock();
+        using var fixture = new Fixture(clock);
+        await fixture.Open();
+        var generation = fixture.Agent.State().Generation;
+        for (var round = 0; round < 3; round++)
+        {
+            // The agent asks for nothing meanwhile.
+            var sends = Enumerable.Range(0, TerminalAgent.MaximumPendingCommands).Select(number => fixture.Agent.SendAsync(generation, "late " + number)).ToArray();
+            Assert.AreEqual("refused", (await fixture.Agent.SendAsync(generation, "one too many")).Status);
+            clock.Advance(TerminalAgent.CommandPatience + TimeSpan.FromSeconds(1));
+            foreach (var send in sends) Assert.AreEqual(new AgentSendResult("refused", "not_linked"), await send.WithinAsync(Patience));
+            fixture.Agent.Seen();
+        }
+        var last = fixture.Agent.SendAsync(generation, "in time");
+        var given = await fixture.Agent.PollAsync(CancellationToken.None).WithinAsync(Patience);
+        Assert.AreEqual("in time", (string?)given.Single()!["text"]);
+        fixture.Agent.Result((string)given[0]!["id"]!, Json("{\"status\":\"delivered\"}"));
+        Assert.AreEqual("delivered", (await last.WithinAsync(Patience)).Status);
+    }
+
+    [TestMethod]
+    public async Task AnAnswerOfAChoiceIsShownWithWhatItMeansOrTheChoiceIsNotOffered()
+    {
+        using var fixture = new Fixture();
+        await fixture.Open();
+        void Ask(string description) => fixture.Emit("{\"type\":\"state\",\"epoch\":1,\"asking\":true,\"question\":{\"id\":\"q\",\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[{\"id\":\"o0\",\"label\":\"Red\",\"description\":\"" + description + "\"}]}}");
+        Ask("warm");
+        Assert.AreEqual(new AgentOption("o0", "Red", "warm"), fixture.Agent.State().Question!.Options.Single());
+        Ask(new string('x', TerminalAgent.MaximumOptionText + 1));
+        Assert.IsTrue(fixture.Agent.State() is { State: "asking", Question: null });
     }
 
     [TestMethod]
@@ -491,7 +544,7 @@ public sealed class TerminalAgentTests
         string Asks(string id, string more = "") => "{\"type\":\"state\",\"epoch\":1,\"asking\":true,\"question\":{\"id\":\"" + id + "\",\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[{\"id\":\"o0\",\"label\":\"Red\"}" + more + "]}}";
         fixture.Emit(Asks("q1"));
         var generation = agent.State().Generation;
-        Assert.AreEqual(new AgentOption("o0", "Red"), agent.State().Question!.Options.Single());
+        Assert.AreEqual(new AgentOption("o0", "Red", string.Empty), agent.State().Question!.Options.Single());
         Assert.AreEqual(new AgentSendResult("refused", "invalid"), await agent.AnswerAsync(generation, "q1", "Red"));
 
         var answering = agent.AnswerAsync(generation, "q1", "o0");

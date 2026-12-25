@@ -1115,8 +1115,8 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
             ("disk usage", async () => { if (state.DiskUsage is not null) await state.DiskUsage.DisposeAsync(); }), // A measurement stops; what it measured is not kept.
             ("sessions", async () => { if (state.Workspace is not null) await Task.WhenAll(state.Workspace.CloseImportsAsync(), state.Workspace.CloseSessionsAsync()); }),
             ("automations", async () => { if (state.Automations is not null) await state.Automations.DisposeAsync(); }), // Nothing more is started; sessions end with the host.
-            ("terminal agents", async () => { if (state.TerminalAgents is not null) await state.TerminalAgents.DisposeAsync(); }), // Nothing is listened to once the application exits.
             ("terminals", async () => { if (state.Terminals is not null) await state.Terminals.CloseAsync(); }), // The programs of the terminals end with the application.
+            ("terminal agents", async () => { if (state.TerminalAgents is not null) await state.TerminalAgents.DisposeAsync(); }), // Nothing is listened to any more, and the files of the agents go once their programs ended.
             ("plugin reviews", () => { state.PluginManagement?.CloseReviews(); return ValueTask.CompletedTask; }),
             ("reminders", async () => { if (state.Reminders is not null) await state.Reminders.DisposeAsync(); }),
             ("providers", async () => { if (state.Providers is not null) await state.Providers.DrainAsync(); }),

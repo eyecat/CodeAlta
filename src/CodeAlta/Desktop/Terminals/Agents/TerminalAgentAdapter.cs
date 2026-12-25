@@ -118,14 +118,18 @@ internal abstract class TerminalAgentAdapter
     }
 
     /// <summary>
-    /// Deletes the folder of a launch. A program that still runs for a moment writes nothing there again: it is given
-    /// files in the folder, and makes none.
+    /// Deletes the folder of a launch. A process that still ends can hold a file of it open for a moment, or write one
+    /// more: it is tried again for a while.
     /// </summary>
-    internal static void Discard(string? folder)
+    internal static async Task DiscardAsync(string? folder)
     {
         if (folder is null) return;
-        try { Directory.Delete(folder, recursive: true); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        for (var attempt = 0; attempt < 20 && Directory.Exists(folder); attempt++)
+        {
+            if (attempt > 0) await Task.Delay(TimeSpan.FromMilliseconds(100)).ConfigureAwait(false);
+            try { Directory.Delete(folder, recursive: true); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     /// <summary>Reads a file packaged with the application for an adapter.</summary>
@@ -205,6 +209,12 @@ internal interface ITerminalAgentRelay : IAsyncDisposable
 {
     /// <summary>The address the program of the agent is started with.</summary>
     string Url { get; }
+
+    /// <summary>
+    /// The folder of the files made for this launch, or null. The program can hold them open for as long as it runs:
+    /// whoever ends the relay deletes the folder, once the program has ended too.
+    /// </summary>
+    string? Folder { get; }
 
     /// <summary>Gives the relay the agent it reports for, before the program starts.</summary>
     void Bind(TerminalAgent agent);
@@ -346,7 +356,8 @@ internal sealed class ClaudeTerminalAgentAdapter : TerminalAgentAdapter
         ArgumentNullException.ThrowIfNull(launch);
         if (launch.Token is null || PrivateFolder(launch.Resources, FolderName(launch)) is not { } folder) return null;
         if (ClaudeLink.Start(launch.Folder, launch.Token, folder) is { } link) return link;
-        Discard(folder);
+        // Nothing was written in it yet.
+        _ = DiscardAsync(folder);
         return null;
     }
 
