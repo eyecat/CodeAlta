@@ -191,9 +191,34 @@ public sealed class TerminalAgentTests
         var after = agent.Read(writing.State.Revision);
         CollectionAssert.AreEqual(new[] { "before" }, after.Rows.Select(static row => row.Text).ToArray(), "The page is told the rows that are left, as a whole.");
         Assert.IsTrue(after.State.Reset > writing.State.Revision);
-        // A recorded message is not given up.
-        fixture.Emit("{\"type\":\"message_discard\",\"epoch\":1,\"live\":0}");
-        Assert.AreEqual(1, agent.Read(0).Rows.Length);
+        // A message that was recorded is not given up, by the number it was written under or by none.
+        fixture.Emit("{\"type\":\"message_start\",\"epoch\":1,\"live\":8,\"role\":\"assistant\",\"text\":\"Whole\"}",
+            "{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"e2\",\"live\":8,\"role\":\"assistant\",\"text\":\"Whole.\"}]}",
+            "{\"type\":\"message_discard\",\"epoch\":1,\"live\":8}",
+            "{\"type\":\"message_discard\",\"epoch\":1,\"live\":0}");
+        CollectionAssert.AreEqual(new[] { "before", "Whole." }, agent.Read(0).Rows.Select(static row => row.Text).ToArray());
+    }
+
+    [TestMethod]
+    public async Task AnAnswerRecordedWhileTheRecordIsReadAgainIsKept()
+    {
+        using var fixture = new Fixture();
+        var agent = fixture.Agent;
+        await fixture.Open(entries: "{\"id\":\"e1\",\"role\":\"user\",\"text\":\"question\"}");
+        fixture.Emit("{\"type\":\"message_start\",\"epoch\":1,\"live\":7,\"role\":\"assistant\",\"text\":\"Ans\"}", "{\"type\":\"lost\",\"epoch\":1}");
+        var branch = await fixture.Take("branch");
+        // The agent made its answer while the message was being written, so the answer does not hold it; the message
+        // is recorded before the host has applied that answer.
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"e2\",\"live\":7,\"role\":\"assistant\",\"text\":\"Answer.\"}]}");
+        agent.Result((string)branch["id"]!, Json("{\"status\":\"ok\",\"entries\":[{\"id\":\"e1\",\"role\":\"user\",\"text\":\"question\"}]}"));
+        await Until(() => agent.State().Consistent, "The rows read again");
+        CollectionAssert.AreEqual(new[] { "question", "Answer." }, agent.Read(0).Rows.Select(static row => row.Text).ToArray());
+
+        // The next reading replaces it as any recorded row.
+        fixture.Emit("{\"type\":\"lost\",\"epoch\":1}");
+        var again = await fixture.Take("branch");
+        agent.Result((string)again["id"]!, Json("{\"status\":\"ok\",\"entries\":[{\"id\":\"e1\",\"role\":\"user\",\"text\":\"question\"}]}"));
+        await Until(() => agent.Read(0).Rows.Length == 1, "The rows of the second reading");
     }
 
     [TestMethod]

@@ -62,6 +62,8 @@ internal sealed class AgentRow
     public int SameUntil { get; set; }
     /// <summary>The revision of the change before the last one.</summary>
     public long PreviousRevision { get; set; }
+    /// <summary>Whether the row was recorded while the record was being read again: that reading may not hold it.</summary>
+    internal bool SinceLoad { get; set; }
 }
 
 /// <summary>What the conversation of an agent is at one moment, without its rows.</summary>
@@ -482,6 +484,7 @@ internal sealed class TerminalAgent
                     {
                         var row = RecordLocked(entry, next, append: true, out var added);
                         if (row is null) continue;
+                        row.SinceLoad = _loadingGeneration == _generation;
                         if (added) { fresh.Add(row); continue; }
                         if (fresh.Count == 0) continue;
                         _rows.RemoveAll(fresh.Contains);
@@ -600,13 +603,14 @@ internal sealed class TerminalAgent
                 _loadFailures = 0;
                 var next = ++_revision;
                 // What the agent recorded replaces what was held, but for what is still being written.
-                _rows.RemoveAll(static row => !row.Provisional);
+                // A row recorded since the record was asked for stays too: the answer may have been made before it.
+                _rows.RemoveAll(static row => !row.Provisional && !row.SinceLoad);
                 _olderAt = 0;
                 // No more than was asked for, whatever the answer holds.
                 foreach (var entry in loaded.EnumerateArray().Take(MaximumLoadedRows)) RecordLocked(entry, next, append: false, out _);
                 _more = Flag(done.Result, "more");
                 _reset = next;
-                foreach (var row in _rows) row.Revision = next;
+                foreach (var row in _rows) (row.Revision, row.SinceLoad) = (next, false);
                 _consistent = true;
                 changed = true;
             }

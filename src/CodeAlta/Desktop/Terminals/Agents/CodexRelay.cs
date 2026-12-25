@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Threading.Channels;
+using CodeAlta.Core.Processes;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
@@ -20,31 +22,45 @@ namespace CodeAlta.Desktop.Terminals.Agents;
 /// The interface is the program of the terminal, which owns it. The app-server is a process of the host for that
 /// launch: it starts before the interface and is ended with it.
 /// </para>
+/// <para>
+/// Nothing waits for the app-server or the interface while it holds a lock: what goes to the app-server is queued
+/// and written by one task, what goes to the interface is written by one other. A peer that sends more than is read
+/// (a message without an end, a queue that fills) ends the relay. One the host can no longer follow only loses Chat.
+/// </para>
 /// </summary>
 internal sealed class CodexRelay : ITerminalAgentRelay
 {
-    /// <summary>The largest message of the interface that is read, in bytes.</summary>
+    /// <summary>The largest message that is read from the interface or from the app-server, in bytes.</summary>
     internal const int MaximumMessageBytes = 64 * 1024 * 1024;
+    /// <summary>The most messages that wait to be written to the app-server.</summary>
+    internal const int MaximumQueuedMessages = 4096;
+    /// <summary>How long the end of the app-server is waited for once it was asked.</summary>
+    internal static readonly TimeSpan EndPatience = TimeSpan.FromSeconds(5);
+
+    private static readonly JsonDocumentOptions Reading = new() { MaxDepth = 256 };
 
     private readonly Lock _gate = new();
-    private readonly Lock _writing = new();
-    private readonly Process _server;
+    private readonly ChildProcess _server;
     private readonly HttpListener _listener;
     private readonly string _token;
     private readonly CodexConversation _conversation;
     private readonly CancellationTokenSource _closing = new();
     private readonly TaskCompletionSource<TerminalAgent> _agent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly Channel<byte[]> _toServer = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(MaximumQueuedMessages) { SingleReader = true });
     private WebSocket? _interface;
     private bool _taken;
-    private long _sequence;
-    private int _disposed;
+    private readonly int _maximumMessageBytes;
+    private long _sequence, _queuedBytes;
+    private Task? _cleanup;
 
-    private CodexRelay(Process server, HttpListener listener, string url, string launch, string token)
+    private CodexRelay(ChildProcess server, HttpListener listener, string url, string launch, string token, int maximumMessageBytes)
     {
-        (_server, _listener, Url, _token) = (server, listener, url, token);
+        (_server, _listener, Url, _token, _maximumMessageBytes) = (server, listener, url, token, maximumMessageBytes);
         _conversation = new CodexConversation("codealta-" + launch[..Math.Min(8, launch.Length)] + "-", static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         _ = Task.Run(AcceptAsync);
         _ = Task.Run(PumpServerAsync);
+        _ = Task.Run(WriteServerAsync);
+        _ = Task.Run(WatchServerAsync);
     }
 
     /// <inheritdoc />
@@ -59,25 +75,28 @@ internal sealed class CodexRelay : ITerminalAgentRelay
     /// <param name="launch">The identifier of the launch.</param>
     /// <param name="token">What the interface names itself with, once.</param>
     /// <returns>The relay, or null when the app-server or the address could not be started.</returns>
-    internal static CodexRelay? Start(string executable, string folder, string launch, string token)
+    internal static CodexRelay? Start(string executable, string folder, string launch, string token) => Start(executable, folder, launch, token, MaximumMessageBytes);
+
+    /// <summary>Starts the app-server of a launch and the address its interface connects to, with the size of the largest message read.</summary>
+    /// <param name="executable">The program of Codex.</param>
+    /// <param name="folder">The folder the agent works in.</param>
+    /// <param name="launch">The identifier of the launch.</param>
+    /// <param name="token">What the interface names itself with, once.</param>
+    /// <param name="maximumMessageBytes">The largest message read, in bytes; twice as many may wait to be written to the app-server.</param>
+    /// <returns>The relay, or null when the app-server or the address could not be started.</returns>
+    internal static CodexRelay? Start(string executable, string folder, string launch, string token, int maximumMessageBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maximumMessageBytes, 1);
         ArgumentException.ThrowIfNullOrEmpty(executable);
         ArgumentException.ThrowIfNullOrEmpty(launch);
         ArgumentException.ThrowIfNullOrEmpty(token);
-        Process? server = null;
+        ChildProcess? server = null;
         try
         {
-            var start = new ProcessStartInfo(executable)
-            {
-                WorkingDirectory = Directory.Exists(folder) ? folder : Environment.CurrentDirectory,
-                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
-                StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = new UTF8Encoding(false),
-            };
+            var start = new ProcessStartInfo(executable) { WorkingDirectory = Directory.Exists(folder) ? folder : Environment.CurrentDirectory, CreateNoWindow = true };
             start.ArgumentList.Add("app-server");
-            server = Process.Start(start);
-            if (server is null) return null;
-            // What the app-server logs is not kept; left unread, it would stop it.
-            _ = server.StandardError.BaseStream.CopyToAsync(Stream.Null);
+            // The relay writes its input and reads its output as bytes; what it logs is dropped without a pipe to drain.
+            server = ChildProcess.Start(start, ChildProcessStreams.Input | ChildProcessStreams.Output, ChildProcessStreams.Error);
             for (var attempt = 0; attempt < 5; attempt++)
             {
                 int port;
@@ -91,14 +110,19 @@ internal sealed class CodexRelay : ITerminalAgentRelay
                 listener.Prefixes.Add($"http://127.0.0.1:{port}/");
                 try { listener.Start(); }
                 catch (HttpListenerException) { listener.Close(); continue; }
-                return new CodexRelay(server, listener, $"ws://127.0.0.1:{port}", launch, token);
+                return new CodexRelay(server, listener, $"ws://127.0.0.1:{port}", launch, token, maximumMessageBytes);
             }
         }
         catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException or IOException or PlatformNotSupportedException)
         {
             // Codex then starts as in any terminal.
         }
-        if (server is not null) End(server);
+        if (server is not null)
+        {
+            try { server.Kill(); }
+            catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or AggregateException) { }
+            server.Dispose();
+        }
         return null;
     }
 
@@ -141,7 +165,7 @@ internal sealed class CodexRelay : ITerminalAgentRelay
             }
             catch (Exception exception) when (exception is WebSocketException or IOException or HttpListenerException or ObjectDisposedException or InvalidOperationException)
             {
-                await DisposeAsync().ConfigureAwait(false);
+                _ = DisposeAsync();
                 return;
             }
         }
@@ -161,46 +185,96 @@ internal sealed class CodexRelay : ITerminalAgentRelay
                 do
                 {
                     read = await socket.ReceiveAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
-                    if (read.MessageType == WebSocketMessageType.Close) return;
-                    if (message.Length + read.Count > MaximumMessageBytes) return;
+                    // The protocol is text: anything else, or more than is read, ends the link.
+                    if (read.MessageType != WebSocketMessageType.Text) return;
+                    if (message.Length + read.Count > _maximumMessageBytes) return;
                     message.Write(buffer, 0, read.Count);
                 }
                 while (!read.EndOfMessage);
-                var line = message.GetBuffer().AsMemory(0, (int)message.Length);
-                Read(line, fromInterface: true);
-                Write(line.Span);
+                if (!FromInterface(message.GetBuffer().AsMemory(0, (int)message.Length))) return;
             }
         }
         catch (Exception exception) when (exception is WebSocketException or IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException) { }
         finally
         {
             // The interface is gone: its app-server has nobody left to serve.
-            await DisposeAsync().ConfigureAwait(false);
+            _ = DisposeAsync();
         }
     }
 
+    // The output of the app-server is read as bytes, a line at a time, and no line is longer than a message may be.
     private async Task PumpServerAsync()
     {
         var cancellationToken = _closing.Token;
+        var buffer = new byte[64 * 1024];
+        using var line = new MemoryStream();
         try
         {
-            while (await _server.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+            var stream = _server.StandardOutput.BaseStream;
+            int read;
+            while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
             {
-                if (line.Length == 0) continue;
-                var bytes = Encoding.UTF8.GetBytes(line);
-                if (!Read(bytes, fromInterface: false)) continue;
-                WebSocket? socket;
-                lock (_gate) socket = _interface;
-                // Only this loop writes to the interface: its messages keep their order.
-                if (socket is { State: WebSocketState.Open }) await socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false);
+                var from = 0;
+                while (from < read)
+                {
+                    var end = Array.IndexOf(buffer, (byte)'\n', from, read - from);
+                    var until = end < 0 ? read : end;
+                    if (line.Length + until - from > _maximumMessageBytes) return;
+                    line.Write(buffer, from, until - from);
+                    from = until + 1;
+                    if (end < 0) break;
+                    var length = (int)line.Length;
+                    if (length > 0 && line.GetBuffer()[length - 1] == (byte)'\r') length--;
+                    if (length > 0)
+                    {
+                        var bytes = line.GetBuffer().AsSpan(0, length).ToArray();
+                        if (FromServer(bytes))
+                        {
+                            WebSocket? socket;
+                            lock (_gate) socket = _interface;
+                            // Only this loop writes to the interface: its messages keep their order.
+                            if (socket is { State: WebSocketState.Open }) await socket.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    line.SetLength(0);
+                }
             }
         }
         catch (Exception exception) when (exception is WebSocketException or IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException) { }
         finally
         {
             // Without its app-server the interface says by itself that it lost it.
-            await DisposeAsync().ConfigureAwait(false);
+            _ = DisposeAsync();
         }
+    }
+
+    // The one writer of the input of the app-server: what the interface and the host send, in the order it was queued.
+    private async Task WriteServerAsync()
+    {
+        var cancellationToken = _closing.Token;
+        try
+        {
+            var stream = _server.StandardInput.BaseStream;
+            await foreach (var line in _toServer.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await stream.WriteAsync(line, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                Interlocked.Add(ref _queuedBytes, -line.Length);
+            }
+        }
+        catch (Exception exception) when (exception is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException) { }
+        finally
+        {
+            _ = DisposeAsync();
+        }
+    }
+
+    // The end of the app-server is known from the process itself: a process it started can keep its output open.
+    private async Task WatchServerAsync()
+    {
+        try { await _server.WaitForExitAsync(_closing.Token).ConfigureAwait(false); }
+        catch (Exception exception) when (exception is OperationCanceledException or InvalidOperationException or ObjectDisposedException or System.ComponentModel.Win32Exception) { }
+        _ = DisposeAsync();
     }
 
     // What Chat asks: taken from the agent as the program of another agent takes it, and answered the same way.
@@ -213,6 +287,11 @@ internal sealed class CodexRelay : ITerminalAgentRelay
             if (!agent.Linked()) return;
             while (!cancellationToken.IsCancellationRequested)
             {
+                // A conversation that is no longer followed stops reporting: Chat says so, and Console goes on.
+                lock (_gate)
+                {
+                    if (_conversation.Broken) return;
+                }
                 agent.Seen();
                 var commands = await agent.PollAsync(cancellationToken).ConfigureAwait(false);
                 if (commands.Count == 0) continue;
@@ -231,19 +310,57 @@ internal sealed class CodexRelay : ITerminalAgentRelay
         catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException or IOException or InvalidOperationException) { }
     }
 
-    /// <returns>Whether the message is passed on.</returns>
-    private bool Read(ReadOnlyMemory<byte> line, bool fromInterface)
+    /// <summary>Takes a message of the interface: it is read, then queued for the app-server as one line.</summary>
+    /// <returns>False when the link has to end.</returns>
+    private bool FromInterface(ReadOnlyMemory<byte> frame)
     {
-        JsonDocument document;
-        try { document = JsonDocument.Parse(line); }
-        catch (JsonException) { return true; } // not understood: passed on as it is
+        JsonDocument? document = null;
+        try { document = JsonDocument.Parse(frame, Reading); }
+        catch (JsonException) { } // not one message: passed on as it is, and no longer followed
+        using (document)
+        {
+            byte[] line;
+            // One message is one line for the app-server, however the interface wrote it.
+            if (document is not null && frame.Span.IndexOfAny((byte)'\n', (byte)'\r') >= 0)
+            {
+                using var compact = new MemoryStream();
+                using (var writer = new Utf8JsonWriter(compact)) document.RootElement.WriteTo(writer);
+                compact.WriteByte((byte)'\n');
+                line = compact.ToArray();
+            }
+            else
+            {
+                line = new byte[frame.Length + 1];
+                frame.CopyTo(line);
+                line[^1] = (byte)'\n';
+            }
+            lock (_gate)
+            {
+                var output = new CodexOutput();
+                if (document is null) _conversation.Break(output);
+                else _conversation.FromInterface(document.RootElement, output);
+                // Queued before anything it changes is told: nothing the host sends for the new state goes before it.
+                var queued = Queue(line);
+                CarryOut(output);
+                return queued;
+            }
+        }
+    }
+
+    /// <summary>Reads a message of the app-server.</summary>
+    /// <returns>Whether the message is passed on to the interface.</returns>
+    private bool FromServer(byte[] line)
+    {
+        JsonDocument? document = null;
+        try { document = JsonDocument.Parse(line, Reading); }
+        catch (JsonException) { }
         using (document)
         {
             lock (_gate)
             {
                 var output = new CodexOutput();
                 var forwarded = true;
-                if (fromInterface) _conversation.FromInterface(document.RootElement, output);
+                if (document is null) _conversation.Break(output);
                 else forwarded = _conversation.FromServer(document.RootElement, output);
                 CarryOut(output);
                 return forwarded;
@@ -254,7 +371,14 @@ internal sealed class CodexRelay : ITerminalAgentRelay
     // Under the gate: what the host is told keeps the order of the messages it comes from.
     private void CarryOut(CodexOutput output)
     {
-        foreach (var request in output.Requests) Write(Encoding.UTF8.GetBytes(request.ToJsonString()));
+        foreach (var request in output.Requests)
+        {
+            var text = request.ToJsonString();
+            var line = new byte[Encoding.UTF8.GetByteCount(text) + 1];
+            Encoding.UTF8.GetBytes(text, line);
+            line[^1] = (byte)'\n';
+            if (!Queue(line)) _ = DisposeAsync();
+        }
         var agent = _agent.Task.IsCompletedSuccessfully ? _agent.Task.Result : null;
         if (agent is null) return;
         if (output.Events.Count > 0)
@@ -275,44 +399,38 @@ internal sealed class CodexRelay : ITerminalAgentRelay
         }
     }
 
-    // One message, one line: the interface and the host both write to the app-server.
-    private void Write(ReadOnlySpan<byte> line)
+    // Never waits: an app-server that stopped reading fills the queue, and the link ends.
+    private bool Queue(byte[] line)
     {
-        try
+        if (Interlocked.Add(ref _queuedBytes, line.Length) > 2L * _maximumMessageBytes || !_toServer.Writer.TryWrite(line))
         {
-            lock (_writing)
-            {
-                var stream = _server.StandardInput.BaseStream;
-                stream.Write(line);
-                stream.WriteByte((byte)'\n');
-                stream.Flush();
-            }
+            Interlocked.Add(ref _queuedBytes, -line.Length);
+            return false;
         }
-        catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException) { }
+        return true;
     }
 
-    /// <inheritdoc />
-    public async ValueTask DisposeAsync()
+    /// <summary>Ends the app-server and closes the address. Every caller waits for the same end.</summary>
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Task cleanup;
+        lock (_gate) cleanup = _cleanup ??= Task.Run(CleanAsync);
+        return new ValueTask(cleanup);
+    }
+
+    private async Task CleanAsync()
+    {
         await _closing.CancelAsync().ConfigureAwait(false);
+        _toServer.Writer.TryComplete();
         WebSocket? socket;
         lock (_gate) socket = _interface;
         try { socket?.Abort(); }
         catch (ObjectDisposedException) { }
         try { _listener.Close(); }
         catch (ObjectDisposedException) { }
-        End(_server);
-    }
-
-    // The app-server and what it started for the agent (its commands) are processes of this launch only.
-    private static void End(Process server)
-    {
-        try
-        {
-            if (!server.HasExited) server.Kill(entireProcessTree: true);
-        }
-        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { }
-        server.Dispose();
+        // The app-server and what it started for the agent (its commands) are processes of this launch only.
+        try { await _server.KillAsync(EndPatience).ConfigureAwait(false); }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or AggregateException or OperationCanceledException) { }
+        finally { _server.Dispose(); }
     }
 }

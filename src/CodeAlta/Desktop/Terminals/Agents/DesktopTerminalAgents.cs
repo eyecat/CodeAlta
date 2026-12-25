@@ -46,6 +46,7 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
     private HttpListener? _listener;
     private string? _url;
     private Task? _serving;
+    private bool _exiting;
 
     /// <summary>Creates the agents of an application.</summary>
     /// <param name="terminals">The terminals of the application.</param>
@@ -116,40 +117,58 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
         var launch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         string? url = null, token = null;
         ITerminalAgentRelay? relay = null;
-        if (adapter.Links)
-        {
-            var secret = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
-            // An agent the host carries the link of has its own address; the others report to the endpoint of the host.
-            relay = adapter.Relay(new AgentLaunch(executable, request.Folder, launch, null, secret, _resources));
-            url = relay is not null ? relay.Url : Listen();
-            if (url is not null) token = secret;
-        }
-        var program = adapter.Launch(new AgentLaunch(executable, request.Folder, launch, url, token, _resources));
-        // An adapter that could not give its program the link (its file could not be written) starts an agent that reports nothing.
-        var credential = program.Environment.GetValueOrDefault(TerminalAgentAdapter.TokenFileVariable);
-        var linked = token is not null && (credential is not null || relay is not null);
+        string? credential = null;
         TerminalAgent? agent = null;
-        var (status, terminal) = _terminals.Create(request with { Title = request.Title ?? adapter.Name }, program, created =>
+        DesktopTerminal? terminal = null;
+        var status = "failed";
+        try
         {
-            // Known before the terminal is listed, and before the program can send its first request.
-            agent = new TerminalAgent(created, adapter, launch, linked ? token : null, created.Describe().ProcessId, _time);
-            _byTerminal[created.Id] = agent;
-            _byLaunch[launch] = agent;
-            relay?.Bind(agent);
-        });
-        if (terminal is null || agent is null)
-        {
-            Discard(credential);
-            if (relay is not null) _ = relay.DisposeAsync().AsTask();
-            return (status, null);
+            if (adapter.Links)
+            {
+                var secret = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+                // An agent the host carries the link of has its own address; the others report to the endpoint of the host.
+                relay = adapter.Relay(new AgentLaunch(executable, request.Folder, launch, null, secret, _resources));
+                if (relay is not null)
+                {
+                    // Kept from here to the end of what it runs: an application that exits waits for it.
+                    lock (_gate)
+                    {
+                        if (_exiting) return ("exiting", null);
+                        _relays[launch] = relay;
+                    }
+                }
+                url = relay is not null ? relay.Url : Listen();
+                if (url is not null) token = secret;
+            }
+            var program = adapter.Launch(new AgentLaunch(executable, request.Folder, launch, url, token, _resources));
+            // An adapter that could not give its program the link (its file could not be written) starts an agent that reports nothing.
+            credential = program.Environment.GetValueOrDefault(TerminalAgentAdapter.TokenFileVariable);
+            var linked = token is not null && (credential is not null || relay is not null);
+            (status, terminal) = _terminals.Create(request with { Title = request.Title ?? adapter.Name }, program, created =>
+            {
+                // Known before the terminal is listed, and before the program can send its first request.
+                agent = new TerminalAgent(created, adapter, launch, linked ? token : null, created.Describe().ProcessId, _time);
+                _byTerminal[created.Id] = agent;
+                _byLaunch[launch] = agent;
+                relay?.Bind(agent);
+            });
         }
+        finally
+        {
+            // Whatever stopped the start, what was made for it does not stay.
+            if (terminal is null || agent is null)
+            {
+                Discard(credential);
+                if (relay is not null) _ = RetireAsync(launch, relay);
+            }
+        }
+        if (terminal is null || agent is null) return (status, null);
         var started = agent;
-        if (relay is not null) _relays[launch] = relay;
         _ = terminal.Ended.ContinueWith(_ =>
         {
             started.Ended();
             // What the host ran for the agent ends with it.
-            if (_relays.TryRemove(launch, out var carried)) _ = carried.DisposeAsync().AsTask();
+            if (relay is not null) _ = RetireAsync(launch, relay);
             // A program that ended before it read its credential leaves none behind.
             Discard(credential);
         }, TaskScheduler.Default);
@@ -159,6 +178,13 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
             if (known != started && _terminals.Find(known.TerminalId) is null) Forget(known);
         }
         return (status, terminal);
+    }
+
+    // The relay stays known until what it ran has ended, so that an exit that comes meanwhile waits for it too.
+    private async Task RetireAsync(string launch, ITerminalAgentRelay relay)
+    {
+        try { await relay.DisposeAsync().ConfigureAwait(false); }
+        finally { _relays.TryRemove(new KeyValuePair<string, ITerminalAgentRelay>(launch, relay)); }
     }
 
     private static void Discard(string? credential)
@@ -179,15 +205,13 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
     {
         HttpListener? listener;
         Task? serving;
-        lock (_gate) (listener, serving, _listener) = (_listener, _serving, null);
+        lock (_gate) (listener, serving, _listener, _exiting) = (_listener, _serving, null, true);
         await _closing.CancelAsync().ConfigureAwait(false);
         try { listener?.Close(); }
         catch (ObjectDisposedException) { }
         if (serving is not null) await serving.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        foreach (var launch in _relays.Keys)
-        {
-            if (_relays.TryRemove(launch, out var relay)) await relay.DisposeAsync().ConfigureAwait(false);
-        }
+        // No relay is added from here on. Each is waited for to its end, also one whose terminal just ended.
+        foreach (var (launch, relay) in _relays.ToArray()) await RetireAsync(launch, relay).ConfigureAwait(false);
         _closing.Dispose();
     }
 

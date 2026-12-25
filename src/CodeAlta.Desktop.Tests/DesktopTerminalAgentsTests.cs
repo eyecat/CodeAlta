@@ -133,6 +133,7 @@ public sealed class DesktopTerminalAgentsTests
         File.WriteAllText(script, """
             #!/bin/sh
             [ "$1" = app-server ] || exit 3
+            echo $$ > "$0.pid"
             while IFS= read -r line; do
               id=$(printf '%s' "$line" | sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\1/')
               case "$line" in
@@ -170,8 +171,15 @@ public sealed class DesktopTerminalAgentsTests
         async Task<string> Next()
         {
             var buffer = new byte[4096];
-            var read = await codex.ReceiveAsync(buffer, CancellationToken.None).WithinAsync(TestTime.Seconds(30));
-            return Encoding.UTF8.GetString(buffer, 0, read.Count);
+            using var message = new MemoryStream();
+            System.Net.WebSockets.WebSocketReceiveResult read;
+            do
+            {
+                read = await codex.ReceiveAsync(buffer, CancellationToken.None).WithinAsync(TestTime.Seconds(30));
+                message.Write(buffer, 0, read.Count);
+            }
+            while (!read.EndOfMessage);
+            return Encoding.UTF8.GetString(message.ToArray());
         }
         await codex.SendAsync(Encoding.UTF8.GetBytes("{\"id\":7,\"method\":\"thread/start\",\"params\":{}}"), System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None);
         StringAssert.Contains(await Next(), "\"id\":7", "The interface is answered by its app-server.");
@@ -182,6 +190,72 @@ public sealed class DesktopTerminalAgentsTests
         StringAssert.Contains(await Next(), "turn/started", "The interface is told of the turn, not of the answer to the request of the host.");
         await WaitFor(() => agent.State().State == "working");
         Assert.AreEqual("refused", (await agent.SendAsync(agent.State().Generation, "/model").WithinAsync(TestTime.Seconds(30))).Status, "A command of the interface is not a message.");
+
+        // Two messages in one: the app-server reads both, the host cannot follow them. Console goes on, Chat stops.
+        var held = agent.State().Generation;
+        await codex.SendAsync(Encoding.UTF8.GetBytes("{\"method\":\"initialized\"}\n{\"id\":8,\"method\":\"thread/start\",\"params\":{}}"), System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None);
+        StringAssert.Contains(await Next(), "\"id\":8", "The messages are still passed on.");
+        await WaitFor(() => agent.State().Generation != held);
+        Assert.AreEqual("refused", (await agent.SendAsync(agent.State().Generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
+
+        // The interface goes: the app-server the host started for it is ended, and the address is closed.
+        var server = int.Parse(File.ReadAllText(script + ".pid").Trim(), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.IsTrue(Running(server));
+        codex.Abort();
+        await WaitFor(() => !Running(server));
+        using var late = new System.Net.WebSockets.ClientWebSocket();
+        await Assert.ThrowsExactlyAsync<System.Net.WebSockets.WebSocketException>(() => late.ConnectAsync(new Uri(url), CancellationToken.None).WithinAsync(TestTime.Seconds(30)));
+    }
+
+    [TestMethod]
+    [DataRow("exec sleep 600", "An app-server that reads nothing")]
+    [DataRow("head -c 300000 /dev/zero | tr '\\0' a; exec sleep 600", "An app-server that writes a message without an end")]
+    public async Task AnAppServerThatSendsOrLeavesMoreThanIsReadEndsTheRelay(string behavior, string what)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("The app-server of the test is a shell script.");
+            return;
+        }
+        var folder = Directory.CreateTempSubdirectory("codealta-codex-relay-");
+        try
+        {
+            var script = Path.Combine(folder.FullName, "codex");
+            File.WriteAllText(script, "#!/bin/sh\necho $$ > \"$0.pid\"\n" + behavior + "\n");
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            await using var relay = CodexRelay.Start(script, folder.FullName, "0123456789abcdef", "token", maximumMessageBytes: 64 * 1024);
+            Assert.IsNotNull(relay);
+            await WaitFor(() => File.Exists(script + ".pid") && File.ReadAllText(script + ".pid").Trim().Length > 0);
+            var server = int.Parse(File.ReadAllText(script + ".pid").Trim(), System.Globalization.CultureInfo.InvariantCulture);
+            using var codex = new System.Net.WebSockets.ClientWebSocket();
+            codex.Options.SetRequestHeader("Authorization", "Bearer token");
+            // More than waits to be written, to an app-server that takes none of it. The relay never waits for it,
+            // and may have ended already for what the app-server wrote.
+            var frame = Encoding.UTF8.GetBytes("{\"method\":\"note\",\"params\":\"" + new string('x', 8 * 1024) + "\"}");
+            try
+            {
+                await codex.ConnectAsync(new Uri(relay.Url), CancellationToken.None).WithinAsync(TestTime.Seconds(30));
+                for (var sent = 0; sent < 64 && codex.State == System.Net.WebSockets.WebSocketState.Open; sent++)
+                    await codex.SendAsync(frame, System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None).WithinAsync(TestTime.Seconds(30));
+            }
+            catch (Exception exception) when (exception is System.Net.WebSockets.WebSocketException or IOException or InvalidOperationException) { }
+            await WaitFor(() => !Running(server));
+            Assert.IsFalse(Running(server), what + " is ended.");
+            // Ending it again waits for the same end.
+            await relay.DisposeAsync().AsTask().WithinAsync(TestTime.Seconds(30));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    // Whether a process runs: one that ended and was not waited for yet does not.
+    private static bool Running(int processId)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(processId);
+            return !process.HasExited && (!OperatingSystem.IsLinux() || !File.ReadAllText($"/proc/{processId}/stat").Contains(") Z ", StringComparison.Ordinal));
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or IOException) { return false; }
     }
 
     private static async Task WaitFor(Func<bool> reached)

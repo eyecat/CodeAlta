@@ -151,15 +151,148 @@ public sealed class CodexConversationTests
         var busy = reader.Command("{\"id\":\"k2\",\"type\":\"send\",\"epoch\":1,\"text\":\"and this\"}").Requests.Single();
         Assert.AreEqual("turn/steer", busy["method"]!.GetValue<string>());
         Assert.AreEqual("u1", busy["params"]!["expectedTurnId"]!.GetValue<string>());
+        var joined = reader.Server("{\"id\":" + busy["id"]!.ToJsonString() + ",\"result\":{\"turnId\":\"u1\"}}", forwarded: false);
+        Assert.AreEqual("delivered", joined.Results.Single().Result["status"]!.GetValue<string>());
+    }
 
-        // The turn ended before the message joined it: it starts the next one, once.
-        reader.Server("{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"t1\",\"status\":{\"type\":\"idle\"}}}");
-        var late = reader.Server("{\"id\":" + busy["id"]!.ToJsonString() + ",\"error\":{\"code\":-32600,\"message\":\"no active turn\"}}", forwarded: false);
-        Assert.AreEqual(0, late.Results.Count);
-        var again = late.Requests.Single();
-        Assert.AreEqual("turn/start", again["method"]!.GetValue<string>());
-        var failed = reader.Server("{\"id\":" + again["id"]!.ToJsonString() + ",\"error\":{\"code\":-32600,\"message\":\"no\"}}", forwarded: false);
-        Assert.AreEqual("failed", failed.Results.Single().Result["status"]!.GetValue<string>());
+    [TestMethod]
+    public void AMessageIsSentOnceWhateverTheAppServerAnswers()
+    {
+        var reader = new Reader();
+        reader.Start("t1");
+        reader.Server("{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t1\",\"turn\":{\"id\":\"u1\"}}}");
+        CodexOutput Answer(string command, string answer)
+        {
+            var request = reader.Command("{\"id\":\"" + command + "\",\"type\":\"send\",\"epoch\":1,\"text\":\"join\"}").Requests.Single();
+            return reader.Server("{\"id\":" + request["id"]!.ToJsonString() + "," + answer + "}", forwarded: false);
+        }
+
+        // The turn ended before the message joined it: the app-server did not take it, and it is not sent to another turn.
+        reader.Server("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t1\",\"turn\":{\"id\":\"u0\"}}}");
+        var rejected = Answer("k1", "\"error\":{\"code\":-32600,\"message\":\"no active turn\"}");
+        Assert.AreEqual(0, rejected.Requests.Count, "Nothing is sent again.");
+        Assert.AreEqual("failed", rejected.Results.Single().Result["status"]!.GetValue<string>());
+        // An error that does not say the message was refused, or an answer that names no turn: nobody knows.
+        Assert.AreEqual("uncertain", Answer("k2", "\"error\":{\"code\":-32603,\"message\":\"internal\"}").Results.Single().Result["status"]!.GetValue<string>());
+        Assert.AreEqual("uncertain", Answer("k3", "\"result\":{}").Results.Single().Result["status"]!.GetValue<string>());
+        var nothing = Answer("k4", "\"other\":1");
+        Assert.AreEqual("uncertain", nothing.Results.Single().Result["status"]!.GetValue<string>(), "An answer with neither a result nor an error is not a delivery.");
+
+        // An answer that comes after the host stopped waiting changes nothing and sends nothing.
+        var slow = reader.Command("{\"id\":\"k5\",\"type\":\"send\",\"epoch\":1,\"text\":\"slow\"}").Requests.Single();
+        reader.Now += CodexConversation.OwnPatience + 1;
+        reader.Command("{\"id\":\"k6\",\"type\":\"commands\",\"epoch\":1,\"query\":\"\"}");
+        var late = reader.Server("{\"id\":" + slow["id"]!.ToJsonString() + ",\"error\":{\"code\":-32600,\"message\":\"no active turn\"}}", forwarded: false);
+        Assert.AreEqual((0, 0, 0), (late.Requests.Count, late.Results.Count, late.Events.Count));
+    }
+
+    [TestMethod]
+    public void HistoryThatIsRewrittenIsAnotherConversationInTheSameThread()
+    {
+        var reader = new Reader();
+        reader.Start("t1", "thread/resume");
+        var waiting = reader.Command("{\"id\":\"k1\",\"type\":\"send\",\"epoch\":1,\"text\":\"about the last answer\"}");
+        Assert.AreEqual(1, waiting.Requests.Count);
+
+        var reverted = reader.Server("{\"method\":\"thread/reverted\",\"params\":{\"threadId\":\"t1\"}}");
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(reverted));
+        Assert.AreEqual(2, reverted.Events[1]["epoch"]!.GetValue<long>());
+        Assert.AreEqual("t1", reverted.Events[1]["sessionId"]!.GetValue<string>());
+        Assert.AreEqual("k1", reverted.Results.Single().Command, "What waited for the history before is answered.");
+        // What was written for the history before is not sent to the one after.
+        Assert.AreEqual("stale", reader.Command("{\"id\":\"k2\",\"type\":\"send\",\"epoch\":1,\"text\":\"old\"}").Results.Single().Result["reason"]!.GetValue<string>());
+        Assert.AreEqual("thread/turns/list", reader.Command("{\"id\":\"k3\",\"type\":\"branch\",\"epoch\":2,\"count\":60}").Requests.Single()["method"]!.GetValue<string>());
+        // Codex 0.180.0 says a compaction as an item of the turn that made it; the turn goes on being the one that runs.
+        reader.Server("{\"method\":\"turn/started\",\"params\":{\"threadId\":\"t1\",\"turn\":{\"id\":\"uc\"}}}");
+        var compacted = reader.Server("{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t1\",\"item\":{\"type\":\"contextCompaction\",\"id\":\"c1\"}}}");
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(compacted));
+        Assert.AreEqual(3, compacted.Events[1]["epoch"]!.GetValue<long>());
+        Assert.IsTrue(compacted.Events[1]["busy"]!.GetValue<bool>());
+        Assert.AreEqual("uc", reader.Command("{\"id\":\"k4\",\"type\":\"send\",\"epoch\":3,\"text\":\"join\"}").Requests.Single()["params"]!["expectedTurnId"]!.GetValue<string>());
+        // A thread that is compacted is rewritten too; a rewriting of another thread is not of this conversation.
+        Assert.AreEqual(0, reader.Server("{\"method\":\"thread/compacted\",\"params\":{\"threadId\":\"other\"}}").Events.Count);
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(reader.Server("{\"method\":\"thread/compacted\",\"params\":{\"threadId\":\"t1\"}}")));
+    }
+
+    [TestMethod]
+    public void ARequestIsKnownByItsIdentifierHoweverItIsWritten()
+    {
+        var reader = new Reader();
+        reader.Start("t1");
+        // The app-server writes the same text its own way.
+        reader.Interface("{\"id\":\"r\\u00e9view\",\"method\":\"thread/resume\",\"params\":{\"threadId\":\"t2\"}}");
+        var opened = reader.Server("{\"id\":\"r\u00e9view\",\"result\":{\"thread\":{\"id\":\"t2\",\"ephemeral\":false,\"status\":{\"type\":\"idle\"}}}}");
+        CollectionAssert.AreEqual(new[] { "closing", "open" }, Types(opened));
+        // A number and the text of its digits are two requests.
+        reader.Interface("{\"id\":5,\"method\":\"thread/resume\",\"params\":{\"threadId\":\"t3\"}}");
+        Assert.AreEqual(0, reader.Server("{\"id\":\"5\",\"result\":{\"thread\":{\"id\":\"t3\",\"ephemeral\":false}}}").Events.Count);
+        Assert.AreEqual(2, reader.Server("{\"id\":5,\"result\":{\"thread\":{\"id\":\"t3\",\"ephemeral\":false}}}").Events.Count);
+        // A question is resolved by the identifier it was asked with.
+        Assert.IsTrue(reader.Server("{\"id\":40,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t3\"}}").Events.Single()["asking"]!.GetValue<bool>());
+        Assert.AreEqual(0, reader.Server("{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t3\",\"requestId\":\"40\"}}").Events.Count);
+        Assert.IsFalse(reader.Server("{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"t3\",\"requestId\":40}}").Events.Single()["asking"]!.GetValue<bool>());
+    }
+
+    [TestMethod]
+    public void TheThreadThatIsShownIsToldAgainAsTheAppServerSaysItIsNow()
+    {
+        var reader = new Reader();
+        reader.Start("t1");
+        // The interface reads the thread it shows again, and the app-server says it waits for an approval.
+        reader.Interface("{\"id\":2,\"method\":\"thread/resume\",\"params\":{\"threadId\":\"t1\"}}");
+        var again = reader.Server("{\"id\":2,\"result\":{\"thread\":{\"id\":\"t1\",\"ephemeral\":false,\"status\":{\"type\":\"active\",\"activeFlags\":[\"waitingOnApproval\"]}},\"model\":\"other\"}}");
+        CollectionAssert.AreEqual(new[] { "state", "model", "lost" }, Types(again), "The same conversation: its state, then its rows read again.");
+        Assert.IsTrue(again.Events[0]["asking"]!.GetValue<bool>());
+        Assert.AreEqual("other", again.Events[1]["model"]!["id"]!.GetValue<string>());
+        Assert.AreEqual(1, again.Events[2]["epoch"]!.GetValue<long>());
+        Assert.AreEqual("asking", reader.Command("{\"id\":\"k1\",\"type\":\"send\",\"epoch\":1,\"text\":\"go\"}").Results.Single().Result["reason"]!.GetValue<string>());
+
+        // The model chosen in Console is the model of the conversation.
+        var chosen = reader.Server("{\"method\":\"thread/settings/updated\",\"params\":{\"threadId\":\"t1\",\"threadSettings\":{\"model\":\"third\"}}}");
+        Assert.AreEqual("third", chosen.Events.Single()["model"]!["id"]!.GetValue<string>());
+        // A thread that failed takes no message.
+        reader.Server("{\"method\":\"thread/status/changed\",\"params\":{\"threadId\":\"t1\",\"status\":{\"type\":\"systemError\"}}}");
+        Assert.AreEqual("unavailable", reader.Command("{\"id\":\"k2\",\"type\":\"send\",\"epoch\":1,\"text\":\"go\"}").Results.Single().Result["reason"]!.GetValue<string>());
+    }
+
+    [TestMethod]
+    public void AConversationThatCanNoLongerBeFollowedTakesNothingMore()
+    {
+        static string Reason(CodexOutput output) => output.Results.Single().Result["reason"]!.GetValue<string>();
+        // More questions than are kept: one that is forgotten would let a message be sent behind it.
+        var reader = new Reader();
+        reader.Start("t1");
+        for (var number = 0; number < CodexConversation.MaximumRemembered; number++)
+            reader.Server("{\"id\":" + (100 + number) + ",\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t1\"}}");
+        var over = reader.Server("{\"id\":9000,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"threadId\":\"t1\"}}");
+        CollectionAssert.AreEqual(new[] { "closing" }, Types(over), "The conversation is retired; the message is still passed on.");
+        Assert.AreEqual("unavailable", Reason(reader.Command("{\"id\":\"k1\",\"type\":\"send\",\"epoch\":1,\"text\":\"go\"}")));
+        // Nothing is opened again, whatever the interface asks from here on.
+        Assert.AreEqual(0, reader.Start("t2", id: 5).Events.Count);
+
+        // A request of the interface that uses an identifier of the host, or several messages in one.
+        var reserved = new Reader();
+        reserved.Start("t1");
+        var own = reserved.Command("{\"id\":\"k1\",\"type\":\"send\",\"epoch\":1,\"text\":\"hello\"}").Requests.Single();
+        var taken = reserved.Interface("{\"id\":\"host-77\",\"method\":\"thread/list\",\"params\":{}}");
+        CollectionAssert.AreEqual(new[] { "closing" }, Types(taken));
+        Assert.AreEqual("stale", Reason(taken), "What waited is answered.");
+        // The answers to the identifiers of the host are still kept from the interface.
+        reserved.Server("{\"id\":" + own["id"]!.ToJsonString() + ",\"result\":{\"turn\":{\"id\":\"u1\"}}}", forwarded: false);
+        var batch = new Reader();
+        batch.Start("t1");
+        CollectionAssert.AreEqual(new[] { "closing" }, Types(batch.Interface("[{\"id\":1,\"method\":\"thread/resume\",\"params\":{\"threadId\":\"t2\"}}]")));
+    }
+
+    [TestMethod]
+    public void OnePieceOfAnAnswerIsKeptNoLongerThanARowIs()
+    {
+        var reader = new Reader();
+        reader.Start("t1");
+        reader.Server("{\"method\":\"item/started\",\"params\":{\"threadId\":\"t1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"i1\",\"text\":\"\"}}}");
+        reader.Now += 100;
+        var told = reader.Server("{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"t1\",\"itemId\":\"i1\",\"delta\":\"" + new string('a', 300 * 1024) + "\"}}");
+        Assert.AreEqual(256 * 1024, told.Events.Single()["text"]!.GetValue<string>().Length);
     }
 
     [TestMethod]
@@ -209,6 +342,26 @@ public sealed class CodexConversationTests
         Assert.AreEqual("ok", result["status"]!.GetValue<string>());
         CollectionAssert.AreEqual(new[] { "second", "two" }, result["entries"]!.AsArray().Select(static entry => entry!["text"]!.GetValue<string>()).ToArray(), "The last rows, in the order of the conversation.");
         Assert.AreEqual(5, result["entries"]![0]!["timestamp"]!.GetValue<long>());
+        Assert.IsTrue(result["more"]!.GetValue<bool>());
+    }
+
+    [TestMethod]
+    public void OlderTurnsAreReadUntilTheRowsAskedForAreThere()
+    {
+        var reader = new Reader();
+        reader.Start("t1", "thread/resume");
+        var first = reader.Command("{\"id\":\"k1\",\"type\":\"branch\",\"epoch\":1,\"count\":3}").Requests.Single();
+        Assert.IsNull(first["params"]!["cursor"]);
+        // The latest turns hold one row that is shown; the app-server says there are older ones.
+        var second = reader.Server("{\"id\":" + first["id"]!.ToJsonString() + ",\"result\":{\"nextCursor\":\"c1\",\"data\":[{\"id\":\"u3\",\"items\":[{\"type\":\"reasoning\",\"id\":\"r\"},{\"type\":\"agentMessage\",\"id\":\"i5\",\"text\":\"five\"}]}]}}", forwarded: false);
+        Assert.AreEqual(0, second.Results.Count);
+        Assert.AreEqual("c1", second.Requests.Single()["params"]!["cursor"]!.GetValue<string>());
+        var done = reader.Server("{\"id\":" + second.Requests[0]["id"]!.ToJsonString() + ",\"result\":{\"nextCursor\":\"c2\",\"data\":["
+            + "{\"id\":\"u2\",\"items\":[{\"type\":\"userMessage\",\"id\":\"i3\",\"content\":[{\"type\":\"text\",\"text\":\"three\"}]},{\"type\":\"agentMessage\",\"id\":\"i4\",\"text\":\"four\"}]},"
+            + "{\"id\":\"u1\",\"items\":[{\"type\":\"agentMessage\",\"id\":\"i2\",\"text\":\"two\"}]}]}}", forwarded: false);
+        Assert.AreEqual(0, done.Requests.Count, "No more is read than is asked for.");
+        var result = done.Results.Single().Result;
+        CollectionAssert.AreEqual(new[] { "three", "four", "five" }, result["entries"]!.AsArray().Select(static entry => entry!["text"]!.GetValue<string>()).ToArray());
         Assert.IsTrue(result["more"]!.GetValue<bool>());
     }
 }
