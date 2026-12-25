@@ -32,6 +32,13 @@ internal abstract class TerminalAgentAdapter
     /// <summary>Whether the agent is started with something that reports to the host.</summary>
     public abstract bool Links { get; }
 
+    /// <summary>
+    /// Starts what carries the link of one start for the host, for an agent that reports through nothing of its own.
+    /// The token of the launch is what its program names itself with.
+    /// </summary>
+    /// <returns>The relay, whose address the program is then started with; null for an agent that needs none, or when it could not be started.</returns>
+    public virtual ITerminalAgentRelay? Relay(AgentLaunch launch) => null;
+
     /// <summary>The program of one start of the agent, with what it is given for this start only: nothing is installed or written in the configuration of the user.</summary>
     public abstract TerminalProgram Launch(AgentLaunch launch);
 
@@ -156,6 +163,16 @@ internal abstract class PiFamilyTerminalAgentAdapter : TerminalAgentAdapter
     }
 }
 
+/// <summary>What carries the link of one start of an agent for the host, from the start of its program to its end.</summary>
+internal interface ITerminalAgentRelay : IAsyncDisposable
+{
+    /// <summary>The address the program of the agent is started with.</summary>
+    string Url { get; }
+
+    /// <summary>Gives the relay the agent it reports for, before the program starts.</summary>
+    void Bind(TerminalAgent agent);
+}
+
 /// <summary>Pi (<c>pi</c>, <c>@earendil-works/pi-coding-agent</c>).</summary>
 internal sealed class PiTerminalAgentAdapter : PiFamilyTerminalAgentAdapter
 {
@@ -183,4 +200,80 @@ internal sealed class OmpTerminalAgentAdapter : PiFamilyTerminalAgentAdapter
 
     /// <inheritdoc />
     public override IReadOnlyList<string> Executables => ["omp"];
+}
+
+/// <summary>
+/// Codex CLI (<c>codex</c>, <c>@openai/codex</c>). Its interface is a client of an app-server: it is started on one
+/// the host runs for this launch (<c>--remote</c>), through a relay of the host that reads what the two say. The
+/// app-server lists no command of the interface, so Chat offers no list and sends none.
+/// </summary>
+internal sealed class CodexTerminalAgentAdapter : TerminalAgentAdapter
+{
+    /// <summary>The variable the interface reads the credential of its connection from. It is spent by the first connection.</summary>
+    internal const string TokenVariable = "CODEALTA_AGENT_TOKEN";
+
+    /// <inheritdoc />
+    public override string Id => "codex";
+
+    /// <inheritdoc />
+    public override string Name => "Codex";
+
+    /// <inheritdoc />
+    public override IReadOnlyList<string> Executables => ["codex"];
+
+    /// <inheritdoc />
+    public override bool Links => true;
+
+    /// <inheritdoc />
+    public override ITerminalAgentRelay? Relay(AgentLaunch launch)
+    {
+        ArgumentNullException.ThrowIfNull(launch);
+        return launch.Token is null ? null : CodexRelay.Start(launch.Executable, launch.Folder, launch.Launch, launch.Token);
+    }
+
+    /// <inheritdoc />
+    public override TerminalProgram Launch(AgentLaunch launch)
+    {
+        ArgumentNullException.ThrowIfNull(launch);
+        var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var arguments = new List<string>();
+        // Without a relay, Codex starts as it would in any terminal, on an app-server of its own: Console only.
+        if (launch.Token is not null && launch.LinkUrl is { } url && url.StartsWith("ws://127.0.0.1:", StringComparison.Ordinal))
+        {
+            arguments.AddRange(["--remote", url, "--remote-auth-token-env", TokenVariable]);
+            environment[TokenVariable] = launch.Token;
+        }
+        return new TerminalProgram(launch.Executable, arguments, environment);
+    }
+
+    /// <inheritdoc />
+    public override IReadOnlyList<AgentCapability> Capabilities(AgentState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (state.State == "ended") return ConsoleOnly("ended");
+        if (!state.Linked)
+        {
+            var why = state.State == "starting" ? "starting" : "not_linked";
+            return [.. AgentCapabilities.All.Select(id => new AgentCapability(id, AgentCapabilities.TemporarilyUnavailable, why))];
+        }
+        var changing = state.State == "changing";
+        var asking = state.State == "asking";
+        AgentCapability Now(string id, string? blocked = null)
+            => changing ? new(id, AgentCapabilities.TemporarilyUnavailable, "changing") : blocked is not null ? new(id, AgentCapabilities.TemporarilyUnavailable, blocked) : new(id, AgentCapabilities.Supported);
+        return
+        [
+            Now(AgentCapabilities.History, state.Consistent || changing ? null : "loading"),
+            Now(AgentCapabilities.LiveText),
+            Now(AgentCapabilities.ToolEvents),
+            new(AgentCapabilities.Lifecycle, AgentCapabilities.Supported),
+            new(AgentCapabilities.Identity, AgentCapabilities.Supported),
+            Now(AgentCapabilities.Submit, asking ? "asking" : state.Consistent || changing ? null : "loading"),
+            Now(AgentCapabilities.BusyInput, asking ? "asking" : null),
+            // The commands of the interface and the skills are listed by the interface only.
+            new(AgentCapabilities.Commands, AgentCapabilities.Unavailable, "not_listed"),
+            new(AgentCapabilities.Skills, AgentCapabilities.Unavailable, "not_listed"),
+            new(AgentCapabilities.Approvals, AgentCapabilities.Supported),
+            new(AgentCapabilities.Model, state.Model is null ? AgentCapabilities.Unknown : AgentCapabilities.Supported),
+        ];
+    }
 }

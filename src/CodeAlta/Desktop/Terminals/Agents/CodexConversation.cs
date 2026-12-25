@@ -1,0 +1,463 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace CodeAlta.Desktop.Terminals.Agents;
+
+/// <summary>What reading one message, or starting one command, makes the relay do.</summary>
+internal sealed class CodexOutput
+{
+    /// <summary>What the conversation became, in the words every agent reports to the host with.</summary>
+    public List<JsonObject> Events { get; } = [];
+    /// <summary>Requests of the host to the app-server.</summary>
+    public List<JsonObject> Requests { get; } = [];
+    /// <summary>Answers to commands of the host, by the identifier of the command.</summary>
+    public List<(string Command, JsonObject Result)> Results { get; } = [];
+}
+
+/// <summary>
+/// What the host understands of the messages between the interface of Codex and its app-server (the protocol of
+/// <c>codex app-server</c>, version 2), and what it asks the app-server itself. It holds no connection: the relay
+/// gives it each message and carries out what it answers.
+/// <para>
+/// The conversation the Console shows is the thread the interface last started, resumed or forked, as its own
+/// requests say; the threads the interface opens for itself (a title, a summary) are marked ephemeral by the
+/// app-server and are not conversations.
+/// </para>
+/// </summary>
+internal sealed class CodexConversation
+{
+    /// <summary>The turns asked of the app-server when the record is read.</summary>
+    internal const int LoadedTurns = 30;
+    /// <summary>How often, in milliseconds, a message being written is told again.</summary>
+    internal const int UpdatePace = 80;
+    private const int MaximumText = 256 * 1024, MaximumToolText = 16 * 1024, MaximumRemembered = 512;
+
+    private sealed record Asked(string Method, string? Thread);
+    private sealed record Own(string Command, Func<JsonElement, CodexOutput, JsonObject?> Answer);
+    private sealed class Writing(long live, bool answer)
+    {
+        public readonly long Live = live;
+        public readonly bool Answer = answer;
+        public readonly StringBuilder Text = new();
+        public long Told;
+    }
+
+    private readonly string _prefix;
+    private readonly Func<long> _milliseconds;
+    private readonly Dictionary<string, Asked> _asked = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string?> _prompts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Own> _own = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Writing> _writing = new(StringComparer.Ordinal);
+    private string? _thread, _turn;
+    private long _epoch, _live, _number;
+    private bool _open, _busy, _waiting, _recorded;
+
+    /// <summary>Creates the reader of one launch.</summary>
+    /// <param name="prefix">What starts the identifiers of the requests of the host: the interface uses none that starts so.</param>
+    /// <param name="milliseconds">The clock, in milliseconds since 1970.</param>
+    internal CodexConversation(string prefix, Func<long> milliseconds)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(prefix);
+        ArgumentNullException.ThrowIfNull(milliseconds);
+        (_prefix, _milliseconds) = (prefix, milliseconds);
+    }
+
+    private bool Asking => _waiting || _prompts.Values.Any(thread => thread is null || thread == _thread);
+
+    /// <summary>Reads a message the interface sends the app-server. It is always passed on.</summary>
+    internal void FromInterface(JsonElement message, CodexOutput output)
+    {
+        if (message.ValueKind != JsonValueKind.Object || Id(message) is not { } id) return;
+        if (Text(message, "method") is { } method)
+        {
+            // What says which conversation the interface shows.
+            if (method is "thread/start" or "thread/resume" or "thread/fork" or "thread/unsubscribe")
+            {
+                if (_asked.Count >= MaximumRemembered) _asked.Clear();
+                _asked[id] = new Asked(method, message.TryGetProperty("params", out var parameters) ? Text(parameters, "threadId") : null);
+            }
+            return;
+        }
+        // The user answered, in Console, something the app-server asked.
+        if (_prompts.Remove(id)) State(output);
+    }
+
+    /// <summary>Reads a message of the app-server.</summary>
+    /// <returns>False when the message answers a request of the host: the interface never asked, and is not told.</returns>
+    internal bool FromServer(JsonElement message, CodexOutput output)
+    {
+        if (message.ValueKind != JsonValueKind.Object) return true;
+        var id = Id(message);
+        var method = Text(message, "method");
+        if (id is not null && method is null)
+        {
+            if (_own.Remove(id, out var own))
+            {
+                if (own.Answer(message, output) is { } result) output.Results.Add((own.Command, result));
+                return false;
+            }
+            if (id.StartsWith('"' + _prefix, StringComparison.Ordinal)) return false;
+            if (_asked.Remove(id, out var asked) && message.TryGetProperty("result", out var answer)) Answered(asked, answer, output);
+            return true;
+        }
+        var parameters = message.TryGetProperty("params", out var given) && given.ValueKind == JsonValueKind.Object ? given : default;
+        var thread = Text(parameters, "threadId");
+        if (id is not null && method is not null)
+        {
+            // Something the user has to answer, which the interface shows in Console.
+            if (method.Contains("requestApproval", StringComparison.Ordinal) || method.Contains("requestUserInput", StringComparison.Ordinal)
+                || method.Contains("elicitation", StringComparison.Ordinal) || method.EndsWith("Approval", StringComparison.Ordinal))
+            {
+                if (_prompts.Count >= MaximumRemembered) _prompts.Clear();
+                _prompts[id] = thread;
+                State(output);
+            }
+            return true;
+        }
+        if (method == "serverRequest/resolved")
+        {
+            if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("requestId", out var request) && _prompts.Remove(request.GetRawText())) State(output);
+            return true;
+        }
+        if (!_open || thread is null || thread != _thread) return true;
+        switch (method)
+        {
+            case "thread/status/changed":
+                if (parameters.TryGetProperty("status", out var status)) Status(status);
+                State(output);
+                break;
+            case "turn/started":
+                _turn = parameters.TryGetProperty("turn", out var started) ? Text(started, "id") : _turn;
+                _busy = true;
+                _recorded = true;
+                State(output);
+                break;
+            case "turn/completed":
+                if (parameters.TryGetProperty("turn", out var completed) && Text(completed, "id") == _turn) _turn = null;
+                Discard(output, static _ => true);
+                break;
+            case "item/started":
+                if (parameters.TryGetProperty("item", out var begun)) Started(begun, output);
+                break;
+            case "item/agentMessage/delta":
+                if (Text(parameters, "itemId") is { } item && _writing.TryGetValue(item, out var writing) && Text(parameters, "delta") is { } delta)
+                {
+                    if (writing.Text.Length < MaximumText) writing.Text.Append(delta);
+                    var now = _milliseconds();
+                    // The whole message so far, at most every UpdatePace: one that is lost is repaired by the next.
+                    if (now - writing.Told >= UpdatePace)
+                    {
+                        writing.Told = now;
+                        Emit(output, "message_update", new JsonObject { ["live"] = writing.Live, ["role"] = "assistant", ["text"] = writing.Text.ToString() });
+                    }
+                }
+                break;
+            case "item/completed":
+                if (parameters.TryGetProperty("item", out var ended)) Completed(ended, output);
+                break;
+            case "thread/closed":
+                Close(output, "closed");
+                break;
+            case "thread/compacted" or "thread/reverted":
+                // What precedes was rewritten: the rows are read again.
+                Emit(output, "lost", []);
+                break;
+        }
+        return true;
+    }
+
+    private void Answered(Asked asked, JsonElement answer, CodexOutput output)
+    {
+        if (asked.Method == "thread/unsubscribe")
+        {
+            // The interface left the conversation and showed no other one yet.
+            if (asked.Thread is not null && asked.Thread == _thread) Close(output, "left");
+            return;
+        }
+        if (!answer.TryGetProperty("thread", out var thread) || thread.ValueKind != JsonValueKind.Object || Text(thread, "id") is not { } id) return;
+        if (thread.TryGetProperty("ephemeral", out var ephemeral) && ephemeral.ValueKind == JsonValueKind.True) return;
+        if (_open && id == _thread)
+        {
+            // The same conversation, read again by the interface.
+            Emit(output, "lost", []);
+            return;
+        }
+        Close(output, "replaced");
+        _thread = id;
+        _epoch++;
+        _open = true;
+        _turn = null;
+        _writing.Clear();
+        // A thread that was just started has no record yet, and the app-server refuses to read one.
+        _recorded = asked.Method != "thread/start";
+        _busy = _waiting = false;
+        if (thread.TryGetProperty("status", out var status)) Status(status);
+        if (thread.TryGetProperty("turns", out var turns) && turns.ValueKind == JsonValueKind.Array && turns.GetArrayLength() > 0)
+        {
+            var last = turns[turns.GetArrayLength() - 1];
+            if (Text(last, "status") == "inProgress") (_turn, _busy) = (Text(last, "id"), true);
+        }
+        var opened = new JsonObject { ["sessionId"] = id, ["sessionFile"] = Text(thread, "path"), ["leafId"] = null, ["busy"] = _busy, ["asking"] = Asking };
+        if ((Text(answer, "model") ?? Text(thread, "model")) is { } model) opened["model"] = new JsonObject { ["id"] = model };
+        Emit(output, "open", opened);
+    }
+
+    private void Close(CodexOutput output, string reason)
+    {
+        if (!_open) return;
+        Emit(output, "closing", new JsonObject { ["reason"] = reason });
+        _open = false;
+        _turn = null;
+        _writing.Clear();
+        // What the host asked of the conversation that is left is answered by nobody the host listens to.
+        foreach (var (key, own) in _own.ToArray())
+        {
+            _own.Remove(key);
+            output.Results.Add((own.Command, Refused("stale")));
+        }
+    }
+
+    private void Status(JsonElement status)
+    {
+        var type = Text(status, "type");
+        _busy = type == "active";
+        _waiting = _busy && status.TryGetProperty("activeFlags", out var flags) && flags.ValueKind == JsonValueKind.Array && flags.GetArrayLength() > 0;
+        if (!_busy) _turn = null;
+    }
+
+    private void State(CodexOutput output)
+    {
+        if (_open) Emit(output, "state", new JsonObject { ["busy"] = _busy, ["asking"] = Asking });
+    }
+
+    private void Started(JsonElement item, CodexOutput output)
+    {
+        if (Text(item, "id") is not { } id) return;
+        switch (Text(item, "type"))
+        {
+            case "userMessage" or "agentMessage" when !_writing.ContainsKey(id):
+                if (_writing.Count >= MaximumRemembered) _writing.Clear();
+                var entry = Entry(item)!;
+                var answer = entry["role"]!.GetValue<string>() == "assistant";
+                // An answer that starts while another is still being written replaces it: the app-server gave that one up.
+                if (answer) Discard(output, static written => written.Answer);
+                var writing = _writing[id] = new Writing(++_live, answer);
+                writing.Text.Append(entry["text"]!.GetValue<string>());
+                Emit(output, "message_start", new JsonObject { ["live"] = writing.Live, ["role"] = entry["role"]!.GetValue<string>(), ["text"] = writing.Text.ToString(), ["timestamp"] = _milliseconds() });
+                break;
+            case "userMessage" or "agentMessage":
+                break;
+            default:
+                if (Tool(item) is var (name, arguments, _, _)) Emit(output, "tool_start", new JsonObject { ["toolCallId"] = id, ["name"] = name, ["args"] = arguments });
+                break;
+        }
+    }
+
+    // What was being written and was never recorded (an answer cut short by a message that joined the turn) is
+    // not in the thread: its row is withdrawn.
+    private void Discard(CodexOutput output, Func<Writing, bool> which)
+    {
+        foreach (var (id, writing) in _writing.ToArray())
+        {
+            if (!which(writing)) continue;
+            _writing.Remove(id);
+            Emit(output, "message_discard", new JsonObject { ["live"] = writing.Live });
+        }
+    }
+
+    private void Completed(JsonElement item, CodexOutput output)
+    {
+        if (Text(item, "id") is not { } id || Entry(item) is not { } entry) return;
+        entry["timestamp"] ??= _milliseconds();
+        if (_writing.Remove(id, out var writing)) entry["live"] = writing.Live;
+        if (Tool(item) is var (name, _, text, failed)) Emit(output, "tool_end", new JsonObject { ["toolCallId"] = id, ["name"] = name, ["isError"] = failed, ["text"] = text });
+        Emit(output, "recorded", new JsonObject { ["leafId"] = id, ["entries"] = new JsonArray(entry) });
+    }
+
+    // An item of a thread as a recorded entry of the conversation, or null for what is not shown (reasoning, plans, hooks).
+    private static JsonObject? Entry(JsonElement item)
+    {
+        if (Text(item, "id") is not { } id) return null;
+        JsonObject? entry = null;
+        switch (Text(item, "type"))
+        {
+            case "userMessage":
+                var said = new StringBuilder();
+                if (item.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var part in content.EnumerateArray())
+                    {
+                        if (Text(part, "type") == "text") said.Append(Text(part, "text"));
+                        else if (Text(part, "type") is "skill" or "mention") said.Append('$').Append(Text(part, "name")).Append(' ');
+                    }
+                }
+                entry = new JsonObject { ["role"] = "user", ["text"] = Clip(said.ToString(), MaximumText) };
+                break;
+            case "agentMessage":
+                entry = new JsonObject { ["role"] = "assistant", ["text"] = Clip(Text(item, "text") ?? string.Empty, MaximumText) };
+                break;
+            default:
+                if (Tool(item) is var (name, arguments, text, failed))
+                {
+                    entry = new JsonObject { ["role"] = "toolResult", ["toolCallId"] = id, ["toolName"] = name, ["isError"] = failed, ["text"] = Clip(text.Length == 0 ? arguments : arguments + "\n" + text, MaximumToolText) };
+                }
+                break;
+        }
+        if (entry is null) return null;
+        entry["id"] = id;
+        foreach (var time in (ReadOnlySpan<string>)["completedAtMs", "startedAtMs"])
+        {
+            if (item.TryGetProperty(time, out var at) && at.ValueKind == JsonValueKind.Number && at.TryGetInt64(out var milliseconds)) { entry["timestamp"] = milliseconds; break; }
+        }
+        return entry;
+    }
+
+    // An item that is the work of a tool: its name, what it was given, what came of it, whether it failed.
+    private static (string Name, string Arguments, string Text, bool Failed)? Tool(JsonElement item)
+    {
+        var failed = Text(item, "status") is "failed" or "declined";
+        switch (Text(item, "type"))
+        {
+            case "commandExecution":
+                var exit = item.TryGetProperty("exitCode", out var code) && code.ValueKind == JsonValueKind.Number && code.TryGetInt32(out var number) ? number : 0;
+                return ("shell", Clip(Text(item, "command") ?? string.Empty, MaximumToolText), Clip(Text(item, "aggregatedOutput") ?? string.Empty, MaximumToolText), failed || exit != 0);
+            case "fileChange":
+                var paths = item.TryGetProperty("changes", out var changes) && changes.ValueKind == JsonValueKind.Array
+                    ? string.Join("\n", changes.EnumerateArray().Select(static change => Text(change, "path")).Where(static path => path is not null)) : string.Empty;
+                return ("apply_patch", Clip(paths, MaximumToolText), Text(item, "status") ?? string.Empty, failed);
+            case "mcpToolCall":
+                var outcome = item.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null ? error.GetRawText() : item.TryGetProperty("result", out var result) && result.ValueKind != JsonValueKind.Null ? result.GetRawText() : string.Empty;
+                return ((Text(item, "server") ?? "mcp") + "." + (Text(item, "tool") ?? string.Empty), Raw(item, "arguments"), Clip(outcome, MaximumToolText), failed);
+            case "dynamicToolCall":
+                return (Text(item, "tool") ?? "tool", Raw(item, "arguments"), Raw(item, "contentItems"), failed || item.TryGetProperty("success", out var success) && success.ValueKind == JsonValueKind.False);
+            case "webSearch":
+                return ("web_search", Clip(Text(item, "query") ?? string.Empty, MaximumToolText), string.Empty, false);
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>Starts a command of the host: it is answered at once, or once the app-server answered what it makes the host ask.</summary>
+    internal void Begin(JsonElement command, CodexOutput output)
+    {
+        if (Text(command, "id") is not { } id) return;
+        var epoch = command.TryGetProperty("epoch", out var named) && named.ValueKind == JsonValueKind.Number && named.TryGetInt64(out var number) ? number : -1;
+        // Everything is about one conversation: the one the host names must be the one the interface shows now.
+        if (!_open || epoch != _epoch || _thread is not { } thread)
+        {
+            output.Results.Add((id, Refused("stale")));
+            return;
+        }
+        switch (Text(command, "type"))
+        {
+            case "branch":
+                var count = command.TryGetProperty("count", out var asked) && asked.ValueKind == JsonValueKind.Number && asked.TryGetInt32(out var rows) ? Math.Clamp(rows, 1, 200) : 50;
+                if (!_recorded)
+                {
+                    output.Results.Add((id, new JsonObject { ["status"] = "ok", ["entries"] = new JsonArray(), ["more"] = false }));
+                    break;
+                }
+                Ask(output, id, "thread/turns/list", new JsonObject { ["threadId"] = thread, ["limit"] = LoadedTurns, ["itemsView"] = "full" }, (answer, _) => Loaded(answer, count));
+                break;
+            case "commands":
+                // The app-server lists no command of the interface: there is nothing to offer that the user could not be misled by.
+                output.Results.Add((id, new JsonObject { ["status"] = "unavailable" }));
+                break;
+            case "send":
+                var text = Text(command, "text") ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(text) || text.Length > MaximumText) output.Results.Add((id, Refused("invalid")));
+                else if (Asking) output.Results.Add((id, Refused("asking")));
+                // A command of the interface runs in the interface only: sent as a message, the model would read its name.
+                else if (IsCommand(text)) output.Results.Add((id, Refused("console_command")));
+                else if (_busy && _turn is null) output.Results.Add((id, Refused("working")));
+                else Send(output, id, thread, text, _turn, again: true);
+                break;
+            default:
+                output.Results.Add((id, Refused("unknown_command")));
+                break;
+        }
+    }
+
+    private void Send(CodexOutput output, string id, string thread, string text, string? turn, bool again)
+    {
+        var input = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text });
+        // While a turn runs, the message joins it, as Enter does in the interface. Otherwise it starts one.
+        var parameters = new JsonObject { ["threadId"] = thread, ["input"] = input };
+        if (turn is not null) parameters["expectedTurnId"] = turn;
+        Ask(output, id, turn is null ? "turn/start" : "turn/steer", parameters, (answer, then) =>
+        {
+            if (!answer.TryGetProperty("error", out var error)) return new JsonObject { ["status"] = "delivered" };
+            // The turn ended between the question and the answer: the message starts the next one, once.
+            if (turn is not null && again && _open && _thread == thread && _turn != turn && !Asking)
+            {
+                Send(then, id, thread, text, _turn, again: false);
+                return null;
+            }
+            return new JsonObject { ["status"] = "failed", ["reason"] = Clip(Text(error, "message") ?? "error", 300) };
+        });
+    }
+
+    private JsonObject Loaded(JsonElement answer, int count)
+    {
+        if (!answer.TryGetProperty("result", out var result) || !result.TryGetProperty("data", out var turns) || turns.ValueKind != JsonValueKind.Array)
+            return new JsonObject { ["status"] = "failed", ["reason"] = "unreadable" };
+        // The turns come the latest first; the conversation is told the oldest first.
+        var entries = new List<JsonObject>();
+        foreach (var turn in turns.EnumerateArray().Reverse())
+        {
+            if (!turn.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array) continue;
+            foreach (var item in items.EnumerateArray())
+            {
+                // What is being written is shown by its own row until it is recorded.
+                if (Text(item, "id") is { } id && _writing.ContainsKey(id)) continue;
+                if (Entry(item) is { } entry) entries.Add(entry);
+            }
+        }
+        var more = result.TryGetProperty("nextCursor", out var cursor) && cursor.ValueKind == JsonValueKind.String || entries.Count > count;
+        var page = new JsonArray();
+        foreach (var entry in entries.Skip(Math.Max(0, entries.Count - count))) page.Add(entry);
+        return new JsonObject { ["status"] = "ok", ["entries"] = page, ["more"] = more };
+    }
+
+    private void Ask(CodexOutput output, string command, string method, JsonObject parameters, Func<JsonElement, CodexOutput, JsonObject?> answer)
+    {
+        var id = _prefix + (++_number).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // Kept by the text of the identifier as the app-server sends it back.
+        _own[JsonValue.Create(id).ToJsonString()] = new Own(command, answer);
+        output.Requests.Add(new JsonObject { ["id"] = id, ["method"] = method, ["params"] = parameters });
+    }
+
+    private void Emit(CodexOutput output, string type, JsonObject body)
+    {
+        body["type"] = type;
+        body["epoch"] = _epoch;
+        output.Events.Add(body);
+    }
+
+    /// <summary>
+    /// Whether a message is one command name with what follows it, as the interface reads a line that starts with a
+    /// slash. A path (<c>/home/user</c>) has a second slash in its first word and is a message.
+    /// </summary>
+    internal static bool IsCommand(string text)
+    {
+        if (text.Length < 2 || text[0] != '/' || !char.IsAsciiLetter(text[1])) return false;
+        var end = 1;
+        while (end < text.Length && !char.IsWhiteSpace(text[end])) end++;
+        return text.AsSpan(1, end - 1).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_:") < 0;
+    }
+
+    private static JsonObject Refused(string reason) => new() { ["status"] = "refused", ["reason"] = reason };
+
+    private static string Clip(string text, int limit) => text.Length > limit ? text[..limit] : text;
+
+    private static string Raw(JsonElement item, string name)
+        => item.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null ? Clip(value.ValueKind == JsonValueKind.String ? value.GetString()! : value.GetRawText(), MaximumToolText) : string.Empty;
+
+    // The identifier of a message as its JSON text: a number and the text of the same digits are two identifiers.
+    private static string? Id(JsonElement message)
+        => message.TryGetProperty("id", out var id) && id.ValueKind is JsonValueKind.String or JsonValueKind.Number ? id.GetRawText() : null;
+
+    private static string? Text(JsonElement item, string name)
+        => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+}

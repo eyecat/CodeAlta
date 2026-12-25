@@ -178,6 +178,25 @@ public sealed class TerminalAgentTests
     }
 
     [TestMethod]
+    public async Task AMessageTheAgentGaveUpBeforeRecordingItLeavesTheConversation()
+    {
+        using var fixture = new Fixture();
+        var agent = fixture.Agent;
+        await fixture.Open(entries: "{\"id\":\"e1\",\"role\":\"user\",\"text\":\"before\"}");
+        fixture.Emit("{\"type\":\"message_start\",\"epoch\":1,\"live\":7,\"role\":\"assistant\",\"text\":\"Half an\"}");
+        var writing = agent.Read(0);
+        Assert.AreEqual(2, writing.Rows.Length);
+
+        fixture.Emit("{\"type\":\"message_discard\",\"epoch\":1,\"live\":7}");
+        var after = agent.Read(writing.State.Revision);
+        CollectionAssert.AreEqual(new[] { "before" }, after.Rows.Select(static row => row.Text).ToArray(), "The page is told the rows that are left, as a whole.");
+        Assert.IsTrue(after.State.Reset > writing.State.Revision);
+        // A recorded message is not given up.
+        fixture.Emit("{\"type\":\"message_discard\",\"epoch\":1,\"live\":0}");
+        Assert.AreEqual(1, agent.Read(0).Rows.Length);
+    }
+
+    [TestMethod]
     public async Task AToolResultTakesTheRowOfItsCall()
     {
         using var fixture = new Fixture();

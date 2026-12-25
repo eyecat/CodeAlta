@@ -29,9 +29,14 @@ public sealed class DesktopTerminalAgentsTests
                 // The program is this process: one that exists, whose start time the host can read.
                 return new FakeTerminalProgram { Process = Environment.ProcessId };
             }, TimeProvider.System);
-            Agents = new DesktopTerminalAgents(Terminals, Path.Combine(_folder.FullName, "state"), [new PiTerminalAgentAdapter(), new OmpTerminalAgentAdapter()], TimeProvider.System, name => installed && name != Missing ? "/programs/" + name : null);
+            Agents = new DesktopTerminalAgents(Terminals, Path.Combine(_folder.FullName, "state"), [new PiTerminalAgentAdapter(), new OmpTerminalAgentAdapter(), new CodexTerminalAgentAdapter()], TimeProvider.System,
+                name => !installed || name == Missing ? null : name == "codex" ? Codex : "/programs/" + name);
         }
 
+        /// <summary>The program found for Codex; none unless a test gives one.</summary>
+        public string? Codex { get; set; }
+        /// <summary>The folder of the test.</summary>
+        public string Folder => _folder.FullName;
         /// <summary>A program that is not on this machine.</summary>
         public string? Missing { get; set; }
         public DesktopTerminals Terminals { get; }
@@ -112,6 +117,81 @@ public sealed class DesktopTerminalAgentsTests
         Assert.AreEqual("Oh My Pi", terminal.Describe().Title);
         Assert.AreEqual("omp", fixture.Agents.KindOf(terminal.Id));
         Assert.AreEqual(HttpStatusCode.OK, (await fixture.Post("/agent/hello", agent.Launch, Token(start), Hello(agent.Launch))).Status);
+    }
+
+    [TestMethod]
+    public async Task CodexIsStartedOnAnAppServerOfTheHostThroughARelayItsInterfaceConnectsToOnce()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("The app-server of the test is a shell script.");
+            return;
+        }
+        await using var fixture = new Fixture();
+        // An app-server that answers what the test needs: a thread to the interface, a turn to the host.
+        var script = Path.Combine(fixture.Folder, "codex");
+        File.WriteAllText(script, """
+            #!/bin/sh
+            [ "$1" = app-server ] || exit 3
+            while IFS= read -r line; do
+              id=$(printf '%s' "$line" | sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\1/')
+              case "$line" in
+                *'"method":"thread/start"'*) printf '%s\n' "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"t1\",\"ephemeral\":false,\"status\":{\"type\":\"idle\"},\"path\":null},\"model\":\"m1\"}}";;
+                *'"method":"turn/start"'*) printf '%s\n' "{\"id\":$id,\"result\":{\"turn\":{\"id\":\"u1\"}}}" '{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}';;
+              esac
+            done
+            """.Replace("\r\n", "\n"));
+        File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        fixture.Codex = script;
+
+        var (terminal, agent, start) = fixture.StartPi("codex");
+        Assert.AreEqual("Codex", terminal.Describe().Title);
+        Assert.AreEqual("--remote", start.Arguments[0]);
+        var url = start.Arguments[1];
+        StringAssert.StartsWith(url, "ws://127.0.0.1:");
+        CollectionAssert.AreEqual(new[] { "--remote-auth-token-env", CodexTerminalAgentAdapter.TokenVariable }, start.Arguments.Skip(2).ToArray());
+        Assert.IsNull(fixture.Agents.LinkUrl, "The endpoint of the other agents is not opened for Codex.");
+        Assert.AreEqual("starting", agent.State().State);
+
+        using (var stranger = new System.Net.WebSockets.ClientWebSocket())
+        {
+            stranger.Options.SetRequestHeader("Authorization", "Bearer nothing");
+            await Assert.ThrowsExactlyAsync<System.Net.WebSockets.WebSocketException>(() => stranger.ConnectAsync(new Uri(url), CancellationToken.None).WithinAsync(TestTime.Seconds(30)));
+        }
+        using var codex = new System.Net.WebSockets.ClientWebSocket();
+        codex.Options.SetRequestHeader("Authorization", "Bearer " + start.Environment[CodexTerminalAgentAdapter.TokenVariable]);
+        await codex.ConnectAsync(new Uri(url), CancellationToken.None).WithinAsync(TestTime.Seconds(30));
+        using (var second = new System.Net.WebSockets.ClientWebSocket())
+        {
+            second.Options.SetRequestHeader("Authorization", "Bearer " + start.Environment[CodexTerminalAgentAdapter.TokenVariable]);
+            await Assert.ThrowsExactlyAsync<System.Net.WebSockets.WebSocketException>(() => second.ConnectAsync(new Uri(url), CancellationToken.None).WithinAsync(TestTime.Seconds(30)), "The credential is spent by the interface.");
+        }
+
+        async Task<string> Next()
+        {
+            var buffer = new byte[4096];
+            var read = await codex.ReceiveAsync(buffer, CancellationToken.None).WithinAsync(TestTime.Seconds(30));
+            return Encoding.UTF8.GetString(buffer, 0, read.Count);
+        }
+        await codex.SendAsync(Encoding.UTF8.GetBytes("{\"id\":7,\"method\":\"thread/start\",\"params\":{}}"), System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None);
+        StringAssert.Contains(await Next(), "\"id\":7", "The interface is answered by its app-server.");
+        await WaitFor(() => agent.State() is { State: "idle", Consistent: true, Model: "m1" });
+
+        var sent = await agent.SendAsync(agent.State().Generation, "hello").WithinAsync(TestTime.Seconds(30));
+        Assert.AreEqual("delivered", sent.Status);
+        StringAssert.Contains(await Next(), "turn/started", "The interface is told of the turn, not of the answer to the request of the host.");
+        await WaitFor(() => agent.State().State == "working");
+        Assert.AreEqual("refused", (await agent.SendAsync(agent.State().Generation, "/model").WithinAsync(TestTime.Seconds(30))).Status, "A command of the interface is not a message.");
+    }
+
+    private static async Task WaitFor(Func<bool> reached)
+    {
+        var limit = DateTime.UtcNow + TestTime.Seconds(30);
+        while (!reached())
+        {
+            Assert.IsTrue(DateTime.UtcNow < limit, "The state was not reached in time.");
+            await Task.Delay(20);
+        }
     }
 
     [TestMethod]

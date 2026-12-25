@@ -40,6 +40,7 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
     private readonly Func<string, string?> _find;
     private readonly ConcurrentDictionary<string, TerminalAgent> _byTerminal = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, TerminalAgent> _byLaunch = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ITerminalAgentRelay> _relays = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _closing = new();
     private readonly SemaphoreSlim _requests = new(MaximumConcurrentRequests);
     private HttpListener? _listener;
@@ -50,7 +51,7 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
     /// <param name="terminals">The terminals of the application.</param>
     /// <param name="resources">The folder the files the agents are started with are written in, or null.</param>
     internal DesktopTerminalAgents(DesktopTerminals terminals, string? resources)
-        : this(terminals, resources, [new PiTerminalAgentAdapter(), new OmpTerminalAgentAdapter()], TimeProvider.System, FindOnPath)
+        : this(terminals, resources, [new PiTerminalAgentAdapter(), new OmpTerminalAgentAdapter(), new CodexTerminalAgentAdapter()], TimeProvider.System, FindOnPath)
     {
     }
 
@@ -114,15 +115,19 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
         if (adapter.Executables.Select(_find).FirstOrDefault(static path => path is not null) is not { } executable) return ("not_installed", null);
         var launch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         string? url = null, token = null;
-        if (adapter.Links && Listen() is { } listening)
+        ITerminalAgentRelay? relay = null;
+        if (adapter.Links)
         {
-            url = listening;
-            token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+            var secret = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+            // An agent the host carries the link of has its own address; the others report to the endpoint of the host.
+            relay = adapter.Relay(new AgentLaunch(executable, request.Folder, launch, null, secret, _resources));
+            url = relay is not null ? relay.Url : Listen();
+            if (url is not null) token = secret;
         }
         var program = adapter.Launch(new AgentLaunch(executable, request.Folder, launch, url, token, _resources));
         // An adapter that could not give its program the link (its file could not be written) starts an agent that reports nothing.
         var credential = program.Environment.GetValueOrDefault(TerminalAgentAdapter.TokenFileVariable);
-        var linked = token is not null && credential is not null;
+        var linked = token is not null && (credential is not null || relay is not null);
         TerminalAgent? agent = null;
         var (status, terminal) = _terminals.Create(request with { Title = request.Title ?? adapter.Name }, program, created =>
         {
@@ -130,16 +135,21 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
             agent = new TerminalAgent(created, adapter, launch, linked ? token : null, created.Describe().ProcessId, _time);
             _byTerminal[created.Id] = agent;
             _byLaunch[launch] = agent;
+            relay?.Bind(agent);
         });
         if (terminal is null || agent is null)
         {
             Discard(credential);
+            if (relay is not null) _ = relay.DisposeAsync().AsTask();
             return (status, null);
         }
         var started = agent;
+        if (relay is not null) _relays[launch] = relay;
         _ = terminal.Ended.ContinueWith(_ =>
         {
             started.Ended();
+            // What the host ran for the agent ends with it.
+            if (_relays.TryRemove(launch, out var carried)) _ = carried.DisposeAsync().AsTask();
             // A program that ended before it read its credential leaves none behind.
             Discard(credential);
         }, TaskScheduler.Default);
@@ -174,6 +184,10 @@ internal sealed class DesktopTerminalAgents : IAsyncDisposable
         try { listener?.Close(); }
         catch (ObjectDisposedException) { }
         if (serving is not null) await serving.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        foreach (var launch in _relays.Keys)
+        {
+            if (_relays.TryRemove(launch, out var relay)) await relay.DisposeAsync().ConfigureAwait(false);
+        }
         _closing.Dispose();
     }
 

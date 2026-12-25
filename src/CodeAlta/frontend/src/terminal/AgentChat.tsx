@@ -111,6 +111,7 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
     : notice.status === "delivered" ? null
     : notice.status === "console" ? t("That command runs in Console. It is in the editor of {agent}, not sent.", agent)
     : notice.status === "uncertain" ? t("It is not known whether the message arrived.")
+    : notice.reason === "console_command" ? t("Commands of {agent} run in Console. Type it there.", agent)
     : notice.reason === "editor_in_use" ? t("That command runs in Console, where something is already typed. Run it there.")
     : t("Not sent: {reason}", { reason: notice.reason ?? notice.status });
 

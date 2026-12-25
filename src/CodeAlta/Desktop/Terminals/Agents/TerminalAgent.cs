@@ -295,6 +295,30 @@ internal sealed class TerminalAgent
         lock (_gate) return _secret;
     }
 
+    /// <summary>
+    /// The agent is linked by the host itself, which carries its connection: there is no program to tell apart from
+    /// another, and no secret to give.
+    /// </summary>
+    /// <returns>False when the agent has ended or is linked already.</returns>
+    internal bool Linked()
+    {
+        lock (_gate)
+        {
+            if (_ended || Token is null || _secret is not null) return false;
+            _secret = Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+            _linkSeen = _time.GetTimestamp();
+            _revision++;
+        }
+        Changed();
+        return true;
+    }
+
+    /// <summary>The link of the agent is alive: what carries it for the host says so while it listens.</summary>
+    internal void Seen()
+    {
+        lock (_gate) _linkSeen = _time.GetTimestamp();
+    }
+
     /// <summary>Whether a request carries the secret of this launch.</summary>
     internal bool Authorized(string? secret)
     {
@@ -406,6 +430,16 @@ internal sealed class TerminalAgent
                 break;
             case "commands_changed":
                 _commandsRevision++;
+                break;
+            case "message_discard":
+                // A message the agent gave up before it recorded it (an answer cut short by another message) was never
+                // part of the conversation: its row goes, and the page is told the rows as a whole.
+                if (item.TryGetProperty("live", out var gone) && gone.ValueKind == JsonValueKind.Number && gone.TryGetInt64(out var discarded)
+                    && _rows.RemoveAll(row => row.Live == discarded && row.EntryId is null) > 0)
+                {
+                    _reset = next;
+                    foreach (var row in _rows) row.Revision = next;
+                }
                 break;
             case "message_start" or "message_update" or "message_end":
                 if (!item.TryGetProperty("live", out var liveValue) || !(liveValue.ValueKind == JsonValueKind.Number && liveValue.TryGetInt64(out var live))) break;
