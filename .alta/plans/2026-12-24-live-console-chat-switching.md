@@ -306,7 +306,10 @@ Ordered by what can be built without leaving the invariants.
     brief (section 12) forbids starting another agent only to list commands, so it is not used. A pasted `/quokka penguin` was expanded by Claude Code
     (`UserPromptExpansion`); a command that opens a menu (`/model`) is put in Console instead.
   - Interrupt: Escape through the PTY aborted the request in flight. Model changes: `PostModelSwitch` (D).
-  - Not run: `/resume`, a real compaction, sub-agents, plan mode, Windows, a real provider.
+  - Run live after the second review: a refused send in shell mode and over an unfinished line, a paste of seven
+    lines (the program wraps it in `<pasted_content>`, which is taken off again), Allow, Deny and a choice from Chat,
+    the same answered or cancelled in Console, `/clear`, `/compact`, `/resume`, `/exit`, in a terminal of 6 rows.
+  - Not run: sub-agents, plan mode, Windows, a real provider.
 - **Antigravity CLI (built: `AntigravityLink`, `AntigravityConversation`, `AntigravityTerminalAgentAdapter`; run on
   1.6.4 with a mock Gemini endpoint on 2026-12-25).** A native binary with its own language server, not a fork of
   Gemini CLI. The owner chose the internal RPC with the documented surfaces as the fallback.
@@ -336,7 +339,8 @@ Ordered by what can be built without leaving the invariants.
     was answered there, the list after a slash is empty, `/clear` and `/exit` are followed. A version other than
     1.6.4 was not available to run: that choice is covered by a host test only.
   - Known: the agent gives the commands it runs `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` by itself, so
-    a command the agent runs can call its server. Not run: Windows, a real provider, sub-agents, compaction.
+    a command the agent runs can call its server. `/compact` and a `/resume` before the first prompt were run after
+    the second review. Not run: Windows, a real provider, sub-agents.
 - **Factory Droid.** Hooks given per launch with `--settings`; they are commands, so a small sender posts to the link
   and the parent chain of the sender is checked. Lifecycle, tools, identity and approvals. No history (the format is
   not documented), no live text, input through the PTY route, no picker. Chat is then a status and activity view;
@@ -426,3 +430,17 @@ terminal with Console only.
 - Open from the review: a first request whose answer is lost leaves that launch without Chat until Pi restarts (the
   token is spent); on Windows `pi` resolves to a script, so the process the terminal starts may not be the one that
   reports (not tried); the process a first request names is what the program says of itself.
+- [x] Independent review of the Claude Code and Antigravity adapters (2026-12-25, 19 findings, all addressed). What
+  gets typed or approved: `AgentEditor` and `TypedMessage` replace the search for the text on the screen, and the
+  paste and Enter are each written under the lock of the terminal while the editor, the conversation, its questions
+  and what the user typed are as expected; a question has a name of its own, is answered once, is over only with its
+  own call, and is offered only when it can be shown whole; an outcome nobody knows is uncertain. What is shown: a
+  session that was left opens nothing, compaction and a rewritten transcript open a new generation, the record and
+  what is appended are read from one place, the server of Antigravity has a pulse, and rows are bounded wherever they
+  are put. Secrets: a folder of the launch only the user enters, and `curl` reads its request from a file there
+  (`-q`, no proxy). Claude Code's own HTTP hooks were run with a proxy configured and do not use it.
+- Open from that review: Windows is untried (the hooks that are `curl` commands, the `title` command, which writes its
+  file in place there). The editor is read from the screens of the versions named above: a version that draws it
+  differently is refused by Chat with "shows something else in Console", and nothing is typed. A stream of Antigravity
+  that stops while its server still answers is not noticed. Claude Code confirms no message while it compacts: one
+  sent then arrives after it, and Chat says that it is not known whether it arrived.

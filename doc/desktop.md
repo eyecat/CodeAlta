@@ -413,30 +413,39 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   reported as uncertain.
   Claude Code has nothing that reports from inside its interface either, and no server to stand in front of. The
   host listens to what Claude Code documents (`ClaudeLink`): hooks given for the launch with `--settings`, posted to
-  a loopback address of that launch with a credential that is in the settings file (only the user reads it, and it
-  is deleted with the launch) and not in the environment, which Claude Code gives every tool it runs; and its
-  transcript, read as it grows. `ClaudeConversation` turns both into the events every agent reports with: the hooks
+  a loopback address of that launch with a credential that is only in files of the launch (in a folder only the
+  user enters, deleted with the launch), not in the environment, which Claude Code gives every tool it runs, nor in
+  the arguments of the hooks that are commands; and its transcript, read as it grows. `ClaudeConversation` turns both into the events every agent reports with: the hooks
   say what happens now (a prompt was taken, the answer grows by lines, a tool runs, something is asked), the
-  transcript is the record, and a row that was shown is replaced by its recorded line by its place, never by its
-  text. A message of Chat is pasted in the terminal; Enter is pressed only once the screen shows the paste, so that a
-  screen that takes no text is never answered by mistake, and the message is delivered when the `UserPromptSubmit`
-  hook says so, uncertain when it does not. The hook of a permission request is held while Console shows the same
-  question: an answer chosen in Chat is what the hook is answered with, an answer given in Console ends it, and a
-  hook that is lost leaves the question to Console. The list after a slash is read from the command and skill files
+  transcript is the record. The two share no identifier: a recorded line takes the row whose text it starts with, and
+  the oldest one when there is none. A transcript that no longer holds what was read of it opens the conversation
+  again as another one. A message is delivered when the `UserPromptSubmit` hook says so. The hook of a permission
+  request is held while Console shows the same question, until its own call ends, its turn ends or Console shows the
+  editor again; an answer chosen in Chat is what the hook is answered with. The list after a slash is read from the command and skill files
   of the folder and of the user (`ClaudeCommands`); no second Claude Code is started to list more.
   Antigravity CLI runs a server in the process of its interface. It is not documented, so the host uses it only with
   the versions it was run with (`AntigravityLink.ServerVersions`) and reads every other version from what the program
   documents. The launch gives the program a credential for that server in its environment, a log of its own
   (`--log-file`) and settings that are not saved (`--settings`) with a `title` command that writes the state the
-  program tells it, version included, in a file of the launch; all three files are deleted with the launch. With the
+  program tells it, version included, in a file; both files are in a folder only the user enters, deleted with the
+  launch. With the
   server, the log says where it listens and which conversation the interface shows, the stream of that conversation
   gives its steps (`AntigravityConversation`: a step that is done is the record, one that is generated is a message
   being written, one that waits is a question), the commands and skills are asked of it, and a question is answered
   with a body built only from what the step said, since the server reads a body it does not expect as a refusal.
-  Without it (another version, a server that does not start or stops answering), the state file says which
+  Each question has a name of its own and is answered once. Without the server (another version, one that does not
+  start, does not answer a pulse beside the stream, or sends an update too large to read), the state file says which
   conversation is shown and whether the agent works or waits, and the transcript the program writes is the record:
-  no text while it is written, no command list, and questions are answered in Console. A message of Chat is pasted
-  in the terminal either way, as for Claude Code, so that it runs with the model and the mode the interface shows.
+  no text while it is written, no command list, and questions are answered in Console; a screen without the editor
+  counts as a question, since the state tells of tool confirmations only. A conversation that was compacted is
+  another one for a draft.
+  Both agents take a message of Chat by a paste in the terminal and the Enter key (`TypedMessage`), so that it runs
+  with the model and the mode the interface shows. `AgentEditor` reads their editor from the screen: the rows between
+  two rules, with the mark of the prompt and the cursor in them. The paste is written only in an empty editor, which
+  a shell mode, a menu or a question is not; Enter only when the editor holds the message and nothing else, nobody
+  typed since, and the conversation and its questions are the same. The look and the write are one step under the
+  lock of the terminal (`DesktopTerminal.WriteWhen`). After the paste, whatever is not certain is reported as
+  uncertain. A command of the interface is only pasted, and the user goes on in Console. A question is offered in Chat only when it can be shown whole.
 
 ## The MCP server and the UI tools
 
