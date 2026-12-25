@@ -433,7 +433,7 @@ terminal with Console only.
 - [x] Independent review of the Claude Code and Antigravity adapters (2026-12-25, 19 findings). A second review
   of their fixes found 6 corrected and 13 in part; see the next item. What
   gets typed or approved: `AgentEditor` and `TypedMessage` replace the search for the text on the screen, and the
-  paste and Enter are each written under the lock of the terminal while the editor, the conversation, its questions
+  paste and Enter are each written only while the editor, the conversation, its questions
   and what the user typed are as expected; a question has a name of its own, is answered once, is over only with its
   own call, and is offered only when it can be shown whole; an outcome nobody knows is uncertain. What is shown: a
   session that was left opens nothing, compaction and a rewritten transcript open a new generation, the record and
@@ -455,3 +455,20 @@ terminal with Console only.
   hooks and streams are waited for, and the folder of a launch is deleted after its program ended.
 - Open from it: a program can change its screen between the last look and the key, which the host cannot exclude; file
   sharing on Windows is untried.
+- [x] Third review, of those fixes (2026-12-25): 5 of the 21 corrected, 16 in part, 12 blockers (B1 to B12) and 8
+  follow-ups (F1 to F8). The blockers are fixed. Enter: the rows, their indentation, the place where a line wraps and
+  the cursor are compared with what the message draws in that width, and what a screen does not show (a tab, blanks
+  before the end of a line) leaves the message in Console; a message with control characters is refused; what ends a
+  message (a question, another conversation) ends it also while it waits to be written. Answers: Console showing its
+  editor again is no proof, and Chat says so; an attempt is remembered for the launch whatever became of it; each
+  answer keeps its own outcome on the page. Conversations: the first sign that Console shows another one stops
+  sending; an incomplete state is no state; a record that is found late, or is gone, is not an empty one.
+  Follow-ups fixed too: F1, F5, F7.
+- Found by the live runs after it: Claude Code runs `/clear` also when lines of text follow it, so a message that
+  starts with a command is one whatever lines it has.
+- Open from it: F2 (a message that is itself a `<pasted_content>` block is shown without it), F3 (a rewrite further
+  back than 4 MB, and records that are too large, are not told), F4 (an answer shown later than eight others can have
+  a second row until it is read again), F6 (a start that hangs in the file system holds up the exit; a folder that
+  stays in use is not deleted later), F8 (a transcript that grows is hashed at each look). A command allowed in Chat
+  that runs for more than eight seconds is reported as not known, since Claude Code says whose answer it took only
+  with the result.

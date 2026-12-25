@@ -424,7 +424,7 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   again as another one. A message is delivered when the `UserPromptSubmit` hook says so. The hook of a permission
   request is held while Console shows the same question, until its own call ends, its turn ends or Console shows the
   editor again; an answer chosen in Chat is what the hook is answered with, and counts as given only once the tool or
-  the transcript says so. A transcript that does not answer holds up neither a hook nor the end of the link. The list after a slash is read from the command and skill files
+  the transcript says so. That Console shows its editor again closes the card and proves nothing. A transcript that does not answer holds up neither a hook nor the end of the link. The list after a slash is read from the command and skill files
   of the folder and of the user (`ClaudeCommands`); no second Claude Code is started to list more.
   Antigravity CLI runs a server in the process of its interface. It is not documented, so the host uses it only with
   the versions it was run with (`AntigravityLink.ServerVersions`) and reads every other version from what the program
@@ -444,18 +444,22 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   conversation is shown and whether the agent works or waits, and the transcript the program writes is the record:
   no text while it is written, no command list, and questions are answered in Console; a screen without the editor
   counts as a question, since the state tells of tool confirmations only. A state that cannot be read for a few looks
-  closes the conversation. A conversation that was compacted is
+  closes the conversation; from the first look that finds one, or a state that names another conversation than the
+  one that is open, nothing is sent or answered. A conversation that was compacted is
   another one for a draft.
   Both agents take a message of Chat by a paste in the terminal and the Enter key (`TypedMessage`), so that it runs
   with the model and the mode the interface shows. `AgentEditor` reads their editor from the screen: the rows between
   two rules, with the mark of the prompt and the cursor in them. The paste is written only in an empty editor, which
   a shell mode, a menu or a question is not; Enter only when the editor shows exactly the message, spaces included,
-  nobody typed since, and the conversation and its questions are the same. A message the editor shows as a mark
+  nobody typed since, and the conversation and its questions are the same. The rows are compared with what the message
+  draws in that width: a line goes on in the next row only where it had no room. What a screen does not show (a tab,
+  blanks before the end of a line) is never taken to be there. A message the editor shows as a mark
   (`[Pasted text]`) or only in part is left there without Enter, and Chat says so. All of it is checked again by the
   task that writes to the program, right before it writes (`DesktopTerminal.WriteWhen`); the program can still change
   its screen between that look and the key, which no host can exclude. After the paste, whatever is not certain is
   reported as uncertain, and a message counts as queued only when the program lists it. A command of the interface is
-  only pasted, and the user goes on in Console once Console shows it. A question is offered in Chat only when it can be shown whole.
+  only pasted, and the user goes on in Console once Console shows it. What ends a message (`TypedMessage.Withdraw`) and
+  what writes it do not wait for each other: whichever is first is what happened. A question is offered in Chat only when it can be shown whole.
 
 ## The MCP server and the UI tools
 
