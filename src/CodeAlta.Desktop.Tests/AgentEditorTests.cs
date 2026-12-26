@@ -66,18 +66,18 @@ public sealed class AgentEditorTests
         static AgentEditor At(int column, params string[] rows) => AgentEditor.Read(Screen(rows.Length, column, [Rule, .. rows, Rule]), '>')!;
         static AgentEditor Shown(params string[] rows) => At(Math.Max(2, rows[^1].Length), rows);
 
-        Assert.IsTrue(Shown("> hello there").Holds("hello there"));
-        Assert.IsTrue(Shown("> first", "", "  last").Holds("first\n\nlast"));
-        Assert.IsTrue(Shown("> if x:", "      run()").Holds("if x:\n    run()"));
-        Assert.IsTrue(At(24, "> wide 漢字 and 😀 end").Holds("wide 漢字 and 😀 end") is false, "the cursor is not where the text ends");
-        Assert.IsTrue(At(22, "> wide 漢字 and 😀 end").Holds("wide 漢字 and 😀 end"));
+        Assert.IsTrue(Shown("> hello there").Holds("hello there", Prompt));
+        Assert.IsTrue(Shown("> first", "", "  last").Holds("first\n\nlast", Prompt));
+        Assert.IsTrue(Shown("> if x:", "      run()").Holds("if x:\n    run()", Prompt));
+        Assert.IsTrue(At(24, "> wide 漢字 and 😀 end").Holds("wide 漢字 and 😀 end", Prompt) is false, "the cursor is not where the text ends");
+        Assert.IsTrue(At(22, "> wide 漢字 and 😀 end").Holds("wide 漢字 and 😀 end", Prompt));
         // What a row of 40 columns has no room for is in the next one, without the blank between.
         const string words = "word word word word word word word";
-        Assert.IsTrue(Shown("> " + words, "  word end").Holds(words + " word end"));
-        Assert.IsTrue(Shown("> " + new string('x', 37), "  xxx").Holds(new string('x', 40)), "a word that is longer than a row");
+        Assert.IsTrue(Shown("> " + words, "  word end").Holds(words + " word end", Prompt));
+        Assert.IsTrue(Shown("> " + new string('x', 37), "  xxx").Holds(new string('x', 40), Prompt), "a word that is longer than a row");
         // Blanks at the end are where the cursor is.
-        Assert.IsTrue(At(9, "> hello").Holds("hello  "));
-        Assert.IsTrue(At(2, "> hello", "").Holds("hello\n"));
+        Assert.IsTrue(At(9, "> hello").Holds("hello  ", Prompt));
+        Assert.IsTrue(At(2, "> hello", "").Holds("hello\n", Prompt));
 
         foreach (var (rows, message) in new (string[], string)[]
         {
@@ -87,14 +87,42 @@ public sealed class AgentEditorTests
             (["> a", "      b"], "a\nb"), (["> a", "  b"], "a\n    b"), (["> hello"], "hello\n"), (["> hello"], "hello  "), (["> hello", ""], "hello"),
             (["> a\u00a0b"], "a b"), (["> a b"], "a\u00a0b"), (["> a    b"], "a\tb"), (["> a", "  b"], "a  \nb"),
             (["> " + words, "  word"], words + "  word"),
+            // One letter that had room, and a blank or a letter that draws a blank, near the end of a row too.
+            (["> " + new string('x', 34), "  y"], new string('x', 34) + "y"), (["> " + new string('x', 34), "  y"], new string('x', 34) + " y"),
+            (["> a\u00a0", "  b"], "a\nb"), (["> hello\u00a0\u00a0"], "hello  "),
             // What a mark stands for is not to be read, also when the message looks like one.
             (["> [Pasted text #1 +20 lines]"], "one\ntwo"), (["> [Pasted text #1 +20 lines]"], "[Pasted text #1 +20 lines]"),
-        }) Assert.IsFalse(Shown(rows).Holds(message), string.Join('|', rows) + " for " + message);
-        Assert.IsFalse(At(3, "> hello").Holds("hello"), "the cursor is in the text");
+        }) Assert.IsFalse(Shown(rows).Holds(message, Prompt), string.Join('|', rows) + " for " + message);
+        Assert.IsFalse(At(3, "> hello").Holds("hello", Prompt), "the cursor is in the text");
 
         Assert.IsTrue(Shown("> [Pasted text #1 +20 lines]").IsPasteMark);
         Assert.IsFalse(At(2, "> [Pasted text #1 +20 lines]").IsPasteMark);
         Assert.IsFalse(Shown("> [Pasted text #2 +20 lines]typed").IsPasteMark);
+        Assert.IsFalse(Shown("> [Pasted text #no]").IsPasteMark);
+        Assert.IsFalse(At(3, "> [Pasted text #1 +20 lines]").IsPasteMark, "the cursor is in it");
+    }
+
+    [TestMethod]
+    public void ALineIsBrokenOnlyWhereItsAgentBreaksIt()
+    {
+        // In 40 columns: Claude Code leaves the last two free and fills a row with the start of a word that is longer
+        // than one; Antigravity leaves one free and begins such a word in a row of its own.
+        static bool Holds(AgentPrompt prompt, string message, params string[] rows) => AgentEditor.Read(Screen(rows.Length, rows[^1].Length, [Rule, prompt.Mark + " " + rows[0][2..], .. rows[1..], Rule]), prompt.Mark)!.Holds(message, prompt);
+        static string X(int count) => new('x', count);
+        foreach (var (prompt, room) in new[] { (ClaudeLink.Prompt, 36), (AntigravityLink.Prompt, 37) })
+        {
+            Assert.IsTrue(Holds(prompt, X(room), "  " + X(room)));
+            Assert.IsTrue(Holds(prompt, X(room + 1), "  " + X(room), "  x"));
+            Assert.IsTrue(Holds(prompt, X(room * 2 + 3), "  " + X(room), "  " + X(room), "  xxx"));
+            Assert.IsFalse(Holds(prompt, X(room + 1), "  " + X(room - 1), "  xx"), "there was room for one more");
+            Assert.IsTrue(Holds(prompt, X(room - 2) + " yy", "  " + X(room - 2), "  yy"));
+            Assert.IsFalse(Holds(prompt, X(room - 2) + " y", "  " + X(room - 2), "  y"), "the word had room");
+        }
+        string[] filled = ["  ab " + X(33), "  " + X(7)], begun = ["  ab", "  " + X(37), "  xxx"];
+        Assert.IsTrue(Holds(ClaudeLink.Prompt, "ab " + X(40), filled));
+        Assert.IsFalse(Holds(AntigravityLink.Prompt, "ab " + X(40), filled));
+        Assert.IsTrue(Holds(AntigravityLink.Prompt, "ab " + X(40), begun));
+        Assert.IsFalse(Holds(ClaudeLink.Prompt, "ab " + X(40), ["  ab", "  " + X(36), "  xxxx"]));
     }
 
     [TestMethod]
@@ -104,6 +132,8 @@ public sealed class AgentEditorTests
         foreach (var text in new[] { "\u0001/model", "/mo\u0001del", "two\u001b[201~", "\u007f", "\u0085" }) Assert.IsNull(TypedMessage.Plain(text));
         // What is not seen before a slash does not hide that a command follows.
         Assert.AreEqual("model", ClaudeConversation.CommandOf("\ufeff\u200b/model"));
+        Assert.AreEqual("model", ClaudeConversation.CommandOf("/mo\u200bdel"));
+        foreach (var blank in new[] { "\u00a0", "\u3000", "\t", "\n", " " }) Assert.AreEqual("clear", ClaudeConversation.CommandOf("/clear" + blank + "more\ntext"));
     }
 
     [TestMethod]
@@ -113,8 +143,10 @@ public sealed class AgentEditorTests
         const string kept = "▸ a b (alt+m to send immediately)";
         Assert.AreEqual(1, AntigravityLink.Kept(Busy("Generating...", kept), "a b"));
         Assert.AreEqual(2, AntigravityLink.Kept(Busy("Generating...", kept, kept), "a b"));
+        Assert.AreEqual(1, AntigravityLink.Kept(Busy("Generating...", kept), "  a b "), "the program leaves out the blanks around it");
         Assert.AreEqual(0, AntigravityLink.Kept(Busy("Generating...", kept), "ab"), "another message");
         Assert.AreEqual(0, AntigravityLink.Kept(Busy(kept, "Generating..."), "a b"), "words of the conversation");
+        Assert.AreEqual(0, AntigravityLink.Kept(new([kept, Rule, ">", Rule, "  ? for shortcuts"], 2, 2, false, 40), "a b"), "the program does not say that it keeps any");
     }
 
     // An agent in a terminal whose program is played by the test, and one message on its way.
@@ -178,6 +210,9 @@ public sealed class AgentEditorTests
     [TestMethod]
     [DataRow("hello there", "> hello there", 13, "", null, true, DisplayName = "The message and nothing else")]
     [DataRow(FullRow + " tail end", "> " + FullRow + "\n  tail end", 10, "", null, true, DisplayName = "A message on two rows")]
+    [DataRow(FullRow + "y", "> " + FullRow + "\n  y", 3, "uncertain", "pasted_not_submitted", false, DisplayName = "A letter that had room")]
+    [DataRow("a\nb", "> a\u00a0\n  b", 3, "uncertain", "pasted_not_submitted", false, DisplayName = "A blank nobody sees")]
+    [DataRow("hello  ", "> hello\u00a0\u00a0", 9, "uncertain", "pasted_not_submitted", false, DisplayName = "Other blanks at the end")]
     [DataRow("a long line that is cut", "> a long line\n  that is cut", 13, "uncertain", "pasted_not_submitted", false, DisplayName = "A line that ends where it had room")]
     [DataRow("if x:\n    run()", "> if x:\n  run()", 7, "uncertain", "pasted_not_submitted", false, DisplayName = "An indentation that is lost")]
     [DataRow("wide 漢字 end", "> wide 漢字 end", 15, "", null, true, DisplayName = "Wide letters")]
@@ -257,6 +292,19 @@ public sealed class AgentEditorTests
         await WaitFor(() => !typing.Terminal.WriteWhen(string.Empty, typed, static _ => true, out _));
         typing.Program.Show("m");
         await WaitFor(() => typing.Terminal.WriteWhen(string.Empty, typed, static _ => true, out _));
+        // Or a part of a letter, after what is there already.
+        foreach (var letter in new[] { "\u00e9"u8.ToArray(), "\u6f22"u8.ToArray(), "\U0001f600"u8.ToArray() })
+        {
+            for (var cut = 1; cut < letter.Length; cut++)
+            {
+                typing.Program.Show([.. "\r\u001b[2K>"u8, .. letter[..cut]]);
+                await WaitFor(() => typing.Terminal.ReadScreen() is var screen && screen.Rows[screen.CursorRow] == ">" && screen.CursorColumn == 1);
+                Assert.IsFalse(typing.Terminal.WriteWhen("x", typed, static _ => true, out _), $"{cut} of {letter.Length}");
+                typing.Program.Show(letter[cut..]);
+                await WaitFor(() => typing.Terminal.WriteWhen(string.Empty, typed, static _ => true, out _));
+            }
+        }
+        Assert.AreEqual(string.Empty, typing.Program.Typed);
         // Whoever sends it no longer wants it: a question came after it was queued.
         foreach (var pasted in new[] { false, true })
         {

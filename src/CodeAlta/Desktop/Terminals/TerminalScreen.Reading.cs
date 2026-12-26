@@ -10,7 +10,7 @@ internal sealed partial class TerminalScreen
     public string[] ScreenRows()
     {
         var rows = new string[_rows];
-        for (var index = 0; index < _rows; index++) rows[index] = Text(_active.Rows[index], 0, _active.Rows[index].Used).TrimEnd();
+        for (var index = 0; index < _rows; index++) rows[index] = Text(_active.Rows[index], 0, _active.Rows[index].Used).TrimEnd(' ');
         return rows;
     }
 

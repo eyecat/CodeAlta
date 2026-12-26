@@ -1,12 +1,19 @@
+using System.Text.RegularExpressions;
+
 namespace CodeAlta.Desktop.Terminals.Agents;
 
 /// <summary>How the prompt of an agent looks.</summary>
 /// <param name="Mark">The mark in front of what is typed for the model. Another mode of the agent has another mark.</param>
+/// <param name="Free">How many columns at the end of a row the agent never writes in.</param>
+/// <param name="Fills">
+/// Whether a word that is longer than a row begins in the room that is left after another word. An agent that does not
+/// begins it in a row of its own.
+/// </param>
 /// <param name="IsHint">
 /// Whether a text is one the agent shows in an empty editor. A text with the cursor before it looks the same, so only
 /// what the agent is known to show counts.
 /// </param>
-internal sealed record AgentPrompt(char Mark, Func<string, bool> IsHint);
+internal sealed record AgentPrompt(char Mark, int Free, bool Fills, Func<string, bool> IsHint);
 
 /// <summary>
 /// The place of a terminal agent that takes a message, read from its screen: the rows between two rules, the first
@@ -17,12 +24,10 @@ internal sealed record AgentPrompt(char Mark, Func<string, bool> IsHint);
 /// <param name="Row">Which of them the cursor is in.</param>
 /// <param name="Column">The column of the cursor on the screen.</param>
 /// <param name="Columns">The width of the screen.</param>
-internal sealed record AgentEditor(IReadOnlyList<string> Rows, int Row, int Column, int Columns)
+internal sealed partial record AgentEditor(IReadOnlyList<string> Rows, int Row, int Column, int Columns)
 {
     /// <summary>The columns the mark of the prompt takes, which the rows after the first one leave empty.</summary>
     private const int Margin = 2;
-    // How many columns at the end of a row the agents can leave free where they break a line.
-    private const int Spare = 4;
 
     /// <summary>Whether the cursor is where an empty editor has it.</summary>
     internal bool AtStart => Row == 0 && Column == Margin;
@@ -67,13 +72,15 @@ internal sealed record AgentEditor(IReadOnlyList<string> Rows, int Row, int Colu
 
     /// <summary>
     /// Whether the editor shows exactly a message and nothing else: each of its lines in rows of its own, and the
-    /// cursor after its last letter. A line goes on in the next row only where the row has no room for what follows;
-    /// one blank is then not shown. What a screen does not show (a tab, blanks before the end of a line) is never
+    /// cursor after its last letter. A line goes on in the next row only where the agent breaks it: before a word the
+    /// row has no room for, the blank before it then not shown, or in a word that no row has room for. What a screen does not show (a tab, blanks before the end of a line) is never
     /// taken to be there, so a message with such a thing is not held.
     /// </summary>
-    internal bool Holds(string message)
+    internal bool Holds(string message, AgentPrompt prompt)
     {
         ArgumentNullException.ThrowIfNull(message);
+        ArgumentNullException.ThrowIfNull(prompt);
+        var room = Columns - prompt.Free - Margin;
         if (message.Length == 0 || IsPasteMark) return false;
         var lines = message.Split('\n');
         var row = 0;
@@ -84,6 +91,7 @@ internal sealed record AgentEditor(IReadOnlyList<string> Rows, int Row, int Colu
             {
                 if (row == Rows.Count) return false;
                 var shown = Rows[row++].AsSpan();
+                if (Width(shown) > room) return false;
                 if (line.TrimEnd(' ').SequenceEqual(shown))
                 {
                     // Blanks at the end draw nothing. After the last line, the cursor says how many there are.
@@ -92,15 +100,23 @@ internal sealed record AgentEditor(IReadOnlyList<string> Rows, int Row, int Colu
                     break;
                 }
                 if (shown.IsEmpty || !line.StartsWith(shown, StringComparison.Ordinal)) return false;
+                var begun = shown[(shown.LastIndexOf(' ') + 1)..];
                 line = line[shown.Length..];
                 var blank = line[0] == ' ';
                 if (blank) line = line[1..];
                 if (line.IsEmpty || char.IsWhiteSpace(line[0])) return false;
-                // The word after a blank did not fit, or the next letter of a word that is longer than a row.
-                var word = 0;
-                while (word < line.Length && !char.IsWhiteSpace(line[word])) word++;
-                var next = blank ? 1 + Width(line[..word]) : Width(line[..(char.IsHighSurrogate(line[0]) && word > 1 ? 2 : 1)]);
-                if (Margin + Width(shown) + next <= Columns - Spare) return false;
+                var end = 0;
+                while (end < line.Length && !char.IsWhiteSpace(line[end])) end++;
+                var word = Width(line[..end]);
+                var next = Width(line[..(char.IsHighSurrogate(line[0]) && end > 1 ? 2 : 1)]);
+                if (blank)
+                {
+                    // The word did not fit. One that fits in no row begins here only when the agent does not begin it where there was room.
+                    if (Width(shown) + 1 + word <= room || (prompt.Fills && word > room && Width(shown) + 1 + next <= room)) return false;
+                    continue;
+                }
+                // Inside a word: it fits in no row, and its next letter did not fit in this one.
+                if (Width(begun) + word <= room || Width(shown) + next <= room || (!prompt.Fills && begun.Length != shown.Length)) return false;
             }
         }
         return false;
@@ -110,7 +126,10 @@ internal sealed record AgentEditor(IReadOnlyList<string> Rows, int Row, int Colu
     /// Whether the editor shows nothing but the mark both agents put in place of a long paste, with the cursor after
     /// it. The paste is known to be there, and what Enter would send cannot be read.
     /// </summary>
-    internal bool IsPasteMark => Rows is [var shown] && !AtStart && shown.StartsWith("[Pasted text #", StringComparison.Ordinal) && shown.IndexOf(']', StringComparison.Ordinal) == shown.Length - 1;
+    internal bool IsPasteMark => Rows is [var shown] && Row == 0 && Column == Margin + shown.Length && Mark().IsMatch(shown);
+
+    [GeneratedRegex(@"\A\[Pasted text #\d{1,9}(?: \+\d{1,9} lines?| \d{1,9} chars)?\]\z")]
+    private static partial Regex Mark();
 
     /// <summary>
     /// Whether a screen without room for the editor shows that a command is typed in it: the menu of commands covers
@@ -267,10 +286,10 @@ internal sealed class TypedMessage
             if (message.Enter)
             {
                 before = queue?.Invoke(agent.Screen(), message.Text) ?? 0;
-                outcome = agent.Press("\r", screen => AgentEditor.Read(screen, prompt.Mark)?.Holds(message.Text) == true, typed, message.ClaimEnter);
+                outcome = agent.Press("\r", screen => AgentEditor.Read(screen, prompt.Mark)?.Holds(message.Text, prompt) == true, typed, message.ClaimEnter);
             }
             // Nothing is pressed after a command of the interface: the user goes on in Console, and sees it there.
-            else if (Shows(screen => AgentEditor.Read(screen, prompt.Mark, covered: true)?.Holds(message.Text) == true)) { ended("console", null); return; }
+            else if (Shows(screen => AgentEditor.Read(screen, prompt.Mark, covered: true)?.Holds(message.Text, prompt) == true)) { ended("console", null); return; }
             else if (Shows(screen => AgentEditor.Offers(screen, prompt.Mark, message.Text))) { ended("console", "menu"); return; }
             // The mark of a long paste does not become the text by waiting.
             if (outcome == AgentTyping.NotWritten && Shows(screen => AgentEditor.Read(screen, prompt.Mark, covered: true) is { IsPasteMark: true })) { ended("console", "not_whole"); return; }

@@ -495,6 +495,8 @@ internal sealed class CodexConversation
             output.Results.Add((id, Refused("stale")));
             return;
         }
+        // The time it was given to the host's queue: the host counts from there.
+        var given = _milliseconds() - (command.TryGetProperty("waited", out var waited) && waited.ValueKind == JsonValueKind.Number && waited.TryGetInt64(out var since) ? Math.Max(0, since) : 0);
         switch (Text(command, "type"))
         {
             case "branch":
@@ -504,7 +506,7 @@ internal sealed class CodexConversation
                     output.Results.Add((id, new JsonObject { ["status"] = "ok", ["entries"] = new JsonArray(), ["more"] = false }));
                     break;
                 }
-                Load(output, id, thread, count, null, [], 1, _milliseconds());
+                Load(output, id, thread, count, null, [], 1, given);
                 break;
             case "commands":
                 // The app-server lists no command of the interface: there is nothing to offer that the user could not be misled by.
@@ -519,7 +521,7 @@ internal sealed class CodexConversation
                 // A command of the interface runs in the interface only: sent as a message, the model would read its name.
                 else if (IsCommand(text)) output.Results.Add((id, Refused("console_command")));
                 else if (_busy && _turn is null) output.Results.Add((id, Refused("working")));
-                else Send(output, id, thread, text, _turn);
+                else Send(output, id, thread, text, _turn, given);
                 break;
             default:
                 output.Results.Add((id, Refused("unknown_command")));
@@ -527,7 +529,7 @@ internal sealed class CodexConversation
         }
     }
 
-    private void Send(CodexOutput output, string id, string thread, string text, string? turn)
+    private void Send(CodexOutput output, string id, string thread, string text, string? turn, long at)
     {
         var input = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text });
         // While a turn runs, the message joins it, as Enter does in the interface. Otherwise it starts one.
@@ -546,7 +548,7 @@ internal sealed class CodexConversation
             var named = answer.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object
                 && (turn is null ? result.TryGetProperty("turn", out var started) && Text(started, "id") is not null : Text(result, "turnId") is not null);
             return named ? new JsonObject { ["status"] = "delivered" } : new JsonObject { ["status"] = "uncertain", ["reason"] = "unreadable_answer" };
-        }, _milliseconds());
+        }, at);
     }
 
     // Reads the record a page of turns at a time, the latest first, until it has the rows asked for.
@@ -605,7 +607,7 @@ internal sealed class CodexConversation
         var now = _milliseconds();
         foreach (var (key, own) in _own.ToArray())
         {
-            if (now - own.At > OwnPatience && _own.Remove(key)) _late.Add(key);
+            if (now - own.At >= OwnPatience && _own.Remove(key)) _late.Add(key);
         }
     }
 

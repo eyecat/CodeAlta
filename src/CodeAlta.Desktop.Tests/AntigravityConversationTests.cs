@@ -16,7 +16,8 @@ public sealed class AntigravityConversationTests
     private sealed class Reader
     {
         private readonly AntigravityConversation _conversation;
-        public long Now = 1000;
+        /// <summary>The clock: right before the steps of these tests were made.</summary>
+        public long Now = At("2026-12-25T08:16:20.500Z");
         public HashSet<string> Commands { get; } = new(StringComparer.Ordinal);
         /// <summary>The trajectory the next updates name; by default the one of the conversation.</summary>
         public string? Trajectory;
@@ -59,6 +60,12 @@ public sealed class AntigravityConversationTests
         /// <summary>The message on its way was pasted and Enter was pressed.</summary>
         public void Entered() => _conversation.Entered();
 
+        public void Typed(AntigravityOutput sent)
+        {
+            Assert.IsTrue(sent.Typed!.ClaimPaste());
+            _conversation.Entered();
+        }
+
         /// <summary>The interface shows the message among those it keeps for later.</summary>
         public AntigravityOutput Queued() => Do(_conversation.Queued);
 
@@ -94,6 +101,8 @@ public sealed class AntigravityConversationTests
         }
     }
 
+    private static long At(string time) => DateTimeOffset.Parse(time, System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeMilliseconds();
+
     private static string[] Types(AntigravityOutput output) => [.. output.Events.Select(static item => item["type"]!.GetValue<string>())];
 
     private static string Status(AntigravityOutput output) => output.Results.Single().Result["status"]!.GetValue<string>();
@@ -111,10 +120,10 @@ public sealed class AntigravityConversationTests
         return new JsonObject { ["type"] = "CORTEX_STEP_TYPE_PLANNER_RESPONSE", ["status"] = status, ["metadata"] = metadata, ["plannerResponse"] = text is null ? new JsonObject() : new JsonObject { ["response"] = text } };
     }
 
-    private static JsonObject Tool(string status, string type = "CORTEX_STEP_TYPE_GENERIC", JsonObject? interaction = null, string name = "run_command", string arguments = "{\"CommandLine\":\"echo ok\",\"WaitMsBeforeAsync\":5000}")
+    private static JsonObject Tool(string status, string type = "CORTEX_STEP_TYPE_GENERIC", JsonObject? interaction = null, string name = "run_command", string arguments = "{\"CommandLine\":\"echo ok\",\"WaitMsBeforeAsync\":5000}", string call = "call-1")
     {
         var step = new JsonObject { ["type"] = type, ["status"] = status,
-            ["metadata"] = new JsonObject { ["createdAt"] = "2026-12-25T08:18:44.805250855Z", ["toolCall"] = new JsonObject { ["id"] = "call-1", ["name"] = name, ["argumentsJson"] = arguments } } };
+            ["metadata"] = new JsonObject { ["createdAt"] = "2026-12-25T08:18:44.805250855Z", ["toolCall"] = new JsonObject { ["id"] = call, ["name"] = name, ["argumentsJson"] = arguments } } };
         if (interaction is not null) step["requestedInteraction"] = interaction;
         return step;
     }
@@ -350,7 +359,7 @@ public sealed class AntigravityConversationTests
 
         // The same step told again asks nothing new; another call in its place is another question.
         Assert.AreEqual(0, reader.Update("c1", true, (1, Tool(Waiting, interaction: Permission()))).Events.Count);
-        var replaced = reader.Update("c1", true, (1, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"rm -r .\"}"))).Events.Single()["question"]!;
+        var replaced = reader.Update("c1", true, (1, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"rm -r .\"}", call: "call-2"))).Events.Single()["question"]!;
         Assert.AreNotEqual(question, replaced["id"]!.GetValue<string>());
         Assert.AreEqual("not_asked", Reason(reader.Answer(question, "allow", id: "a3")));
 
@@ -451,8 +460,84 @@ public sealed class AntigravityConversationTests
         Assert.IsNotNull(reader.Update("c1", true, (0, second)).Events.Last()["question"]);
 
         // Another call in the same place is another question.
-        var other = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"rm -r .\"}"))).Events.Last();
+        var other = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"rm -r .\"}", call: "call-2"))).Events.Last();
         Assert.IsNotNull(other["question"]);
+    }
+
+    [TestMethod]
+    [DataRow("described", "{\"CommandLine\":\"echo ok\",\"WaitMsBeforeAsync\":5000}")]
+    [DataRow(null, "{\"CommandLine\":\"echo ok\",\"WaitMsBeforeAsync\":5000.0}")]
+    public void AnAnswerThatMayHaveArrivedIsNotGivenAgainHoweverItsQuestionIsWorded(string? description, string arguments)
+    {
+        foreach (var reopened in new[] { false, true })
+        {
+            var reader = Open();
+            var question = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission()))).Events.Last()["question"]!["id"]!.GetValue<string>();
+            Assert.AreEqual(1, reader.Answer(question, "allow").Interactions.Count);
+            reader.Answered("a1", "uncertain");
+            if (reopened) reader.Reopen();
+            var interaction = Permission();
+            if (description is not null) interaction["permission"]!["actionDescription"] = description;
+            reader.Update("c1", true, (0, Tool(Waiting, interaction: interaction, arguments: arguments)));
+            foreach (var id in Enumerable.Range(1, 4).Select(static number => "s0-" + number))
+                foreach (var epoch in new[] { 1, 2 }) Assert.AreEqual(0, reader.Answer(id, "allow", id: "a2", epoch: epoch).Interactions.Count, id);
+        }
+    }
+
+    [TestMethod]
+    public void AQuestionWhoseCallWasGivenSomethingElseIsAskedAnew()
+    {
+        var reader = Open();
+        string? Shown(string arguments) => reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), name: "custom", arguments: arguments))).Events.LastOrDefault()?["question"]?["id"]?.GetValue<string>();
+        var text = Shown("{\"argumentsJson\":\"true\"}");
+        var value = Shown("{\"argumentsJson\":true}");
+        Assert.IsTrue(text is not null && value is not null && text != value, "a text and a value are not the same");
+        Assert.AreEqual("not_asked", Reason(reader.Answer(text!, "allow")));
+        Assert.AreEqual(1, reader.Answer(value!, "allow", id: "a2").Interactions.Count);
+    }
+
+    private static JsonObject Completed(string status, params JsonObject[] responses)
+    {
+        var step = Tool(status, "CORTEX_STEP_TYPE_RUN_COMMAND", status == Waiting ? Permission() : null);
+        step["completedInteractions"] = new JsonArray([.. responses.Select(static response => (JsonNode)new JsonObject { ["response"] = response.DeepClone() })]);
+        return step;
+    }
+
+    [TestMethod]
+    [DataRow("none", "uncertain", "not_confirmed")]
+    [DataRow("other", "uncertain", "not_confirmed")]
+    [DataRow("same", "answered", null)]
+    [DataRow("opposite", "refused", "answered_in_console")]
+    public void OnlyWhatAStepTookAfterItAskedSaysWhatBecameOfAnAnswer(string then, string status, string? reason)
+    {
+        var allowed = new JsonObject { ["permission"] = new JsonObject { ["allow"] = true } };
+        var last = then switch { "none" => null, "other" => new JsonObject { ["askQuestion"] = new JsonObject() }, "same" => allowed, _ => new JsonObject { ["permission"] = new JsonObject() } };
+        foreach (var stepFirst in new[] { false, true })
+        {
+            var reader = Open();
+            // The step was allowed something before, and asks again.
+            var question = reader.Update("c1", true, (0, Completed(Waiting, allowed))).Events.Last()["question"]!["id"]!.GetValue<string>();
+            reader.Answer(question, "allow");
+            var step = last is null ? Completed("CORTEX_STEP_STATUS_CANCELED", allowed) : Completed(Done, allowed, last);
+            var first = stepFirst ? reader.Update("c1", true, (0, step)) : reader.Answered("a1", "taken");
+            Assert.AreEqual(0, first.Results.Count);
+            var end = stepFirst ? reader.Answered("a1", "taken") : reader.Update("c1", true, (0, step));
+            Assert.AreEqual((status, reason), (Status(end), Reason(end)));
+        }
+    }
+
+    [TestMethod]
+    [DataRow("Pick one?", "o-blue", "answered")]
+    [DataRow("Pick one?", "o-red", "refused")]
+    [DataRow("Pick two?", "o-blue", "uncertain")]
+    public void AChoiceIsAnsweredByTheOptionOfItsOwnQuestion(string about, string option, string status)
+    {
+        var reader = Open();
+        var question = reader.Update("c1", true, (0, Tool(Waiting, "CORTEX_STEP_TYPE_ASK_QUESTION", Ask(), "ask_question", "{}"))).Events.Last()["question"]!["id"]!.GetValue<string>();
+        reader.Answer(question, "o1");
+        reader.Answered("a1", "taken");
+        var response = new JsonObject { ["askQuestion"] = new JsonObject { ["responses"] = new JsonArray(new JsonObject { ["question"] = about, ["selectedOptionIds"] = new JsonArray(option) }) } };
+        Assert.AreEqual(status, Status(reader.Update("c1", true, (0, Completed(Done, response)))));
     }
 
     [TestMethod]
@@ -462,12 +547,17 @@ public sealed class AntigravityConversationTests
         JsonNode? question = null;
         for (var number = 0; number <= AntigravityConversation.MaximumAnswers; number++)
         {
-            question = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), arguments: "{\"CommandLine\":\"echo " + number + "\"}"))).Events.Last()["question"];
+            question = reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), call: "call-" + number))).Events.Last()["question"];
+            Assert.AreEqual(number < AntigravityConversation.MaximumAnswers, question is not null, "question " + number);
             if (question is null) break;
             reader.Answer(question["id"]!.GetValue<string>(), "allow", id: "a" + number);
             reader.Answered("a" + number, "uncertain");
         }
         Assert.IsNull(question, "one that is forgotten could be answered twice");
+        // None that was answered is offered again, also in another conversation and back.
+        reader.Shown("c2");
+        reader.Shown("c1");
+        Assert.IsNull(reader.Update("c1", true, (0, Tool(Waiting, interaction: Permission(), call: "call-0"))).Events.Last()["question"]);
     }
 
     [TestMethod]
@@ -488,7 +578,7 @@ public sealed class AntigravityConversationTests
     [TestMethod]
     public void WordsFromLongAgoInARecordThatIsFoundLateDeliverNothing()
     {
-        var reader = new Reader { Now = DateTimeOffset.Parse("2026-12-25T08:50:01.900Z", System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeMilliseconds() };
+        var reader = new Reader { Now = At("2026-12-25T08:50:01.900Z") };
         reader.Told("idle");
         reader.Lines(record: true);
         reader.Send("hello");
@@ -496,6 +586,41 @@ public sealed class AntigravityConversationTests
         Assert.AreEqual(0, reader.Lines(record: false, Request(0, "hello").Replace("2026-12-25T08:50:01Z", "2000-01-01T00:00:00Z", StringComparison.Ordinal)).Results.Count);
         Assert.AreEqual(0, reader.Lines(record: false, Request(1, "hello").Replace("\"created_at\"", "\"other\"", StringComparison.Ordinal)).Results.Count, "it does not say when");
         Assert.AreEqual("delivered", Status(reader.Lines(record: false, Request(2, "hello"))), "the times are of whole seconds");
+    }
+
+    [TestMethod]
+    [DataRow("2026-12-25T08:50:01.180Z", false, DisplayName = "720 ms before Enter")]
+    [DataRow("2026-12-25T08:50:00.400Z", false, DisplayName = "A second and a half before it")]
+    [DataRow("2026-12-25T08:50:00Z", false, DisplayName = "The whole second before it")]
+    [DataRow("2026-12-26T08:50:01.900Z", false, DisplayName = "A day after it")]
+    [DataRow("2026-12-25T08:50:01.900Z", true, DisplayName = "With Enter")]
+    [DataRow("2026-12-25T08:50:02.400Z", true, DisplayName = "Right after it")]
+    public void AMessageIsTheOneOfChatOnlyWhenItWasSaidOnceEnterWasPressed(string at, bool delivered)
+    {
+        var reader = new Reader { Now = At("2026-12-25T08:50:01.900Z") };
+        reader.Told("idle");
+        reader.Lines(record: true);
+        reader.Typed(reader.Send("hello"));
+        Assert.AreEqual(delivered ? 1 : 0, reader.Lines(record: false, Request(0, "hello").Replace("\"created_at\":\"2026-12-25T08:50:01Z\"", "\"created_at\":\"" + at + "\"", StringComparison.Ordinal)).Results.Count);
+    }
+
+    [TestMethod]
+    public void AMessageIsTheSameWithoutTheBlanksAroundItAndOtherwiseExact()
+    {
+        var reader = Open((0, User("Before")));
+        reader.Typed(reader.Send("  two  words "));
+        Assert.AreEqual(0, reader.Update("c1", true, (1, User("two words"))).Results.Count);
+        Assert.AreEqual("delivered", Status(reader.Update("c1", true, (2, User("two  words")))));
+    }
+
+    [TestMethod]
+    public void AMessageIsKeptForLaterOnlyByAProgramThatWorks()
+    {
+        var reader = Open((0, User("Before")));
+        reader.Typed(reader.Send("hello"));
+        Assert.AreEqual(0, reader.Queued().Results.Count);
+        reader.Update("c1", true);
+        Assert.AreEqual("queued", Status(reader.Queued()));
     }
 
     [TestMethod]
@@ -523,6 +648,16 @@ public sealed class AntigravityConversationTests
         var alike = Ask();
         alike["askQuestion"]!["questions"]![0]!["options"]![1]!["text"] = " red";
         Assert.IsNull(Shown(Tool(Waiting, "CORTEX_STEP_TYPE_ASK_QUESTION", alike, "ask_question", "{}")));
+        alike = Ask();
+        alike["askQuestion"]!["questions"]![0]!["options"]![1]!["text"] = "r\ufe0fed";
+        Assert.IsNull(Shown(Tool(Waiting, "CORTEX_STEP_TYPE_ASK_QUESTION", alike, "ask_question", "{}")));
+        // What names an option is kept for the whole launch.
+        foreach (var length in new[] { 128, 129 })
+        {
+            var named = Ask();
+            named["askQuestion"]!["questions"]![0]!["options"]![1]!["id"] = new string('i', length);
+            Assert.AreEqual(length == 128, Shown(Tool(Waiting, "CORTEX_STEP_TYPE_ASK_QUESTION", named, "ask_question", "{}")) is not null);
+        }
         Assert.IsNull(Shown(Tool(Waiting, interaction: Permission(), arguments: new JsonObject { ["CommandLine"] = new string('x', TerminalAgent.MaximumQuestionText) }.ToJsonString())));
         Assert.IsNull(Shown(Tool(Waiting, interaction: Permission(), arguments: "not json")));
         // What is asked about something the call does not name is said too.
@@ -567,7 +702,7 @@ public sealed class AntigravityConversationTests
     [TestMethod]
     public void AVersionWithoutItsServerIsReadFromTheStateItTellsAndTheTranscriptItWrites()
     {
-        var reader = new Reader();
+        var reader = new Reader { Now = At("2026-12-25T08:50:01.500Z") };
         // Before its first prompt the program has no conversation: Chat is open, with nothing to read.
         CollectionAssert.AreEqual(new[] { "open" }, Types(reader.Told("idle", conversation: null)));
         Assert.IsNull(reader.Transcript);

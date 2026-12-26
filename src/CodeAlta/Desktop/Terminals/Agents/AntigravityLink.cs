@@ -51,7 +51,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     /// <summary>How many looks in a row must find no state that can be read before nothing is known of the program, or one of another conversation than its server tells.</summary>
     internal const int LooksWithoutState = 8;
     /// <summary>The prompt of the program. The one of its shell mode has another mark. Its empty editor can name the mode of the program.</summary>
-    internal static readonly AgentPrompt Prompt = new('>', static text => ModeHint().IsMatch(text));
+    internal static readonly AgentPrompt Prompt = new('>', Free: 1, Fills: false, static text => ModeHint().IsMatch(text));
     /// <summary>What the address of a link starts with, and the files of the folder of its launch.</summary>
     internal const string Scheme = "antigravity:", LogName = "agy.log", StateName = "agy.state";
     /// <summary>The most commands and skills listed.</summary>
@@ -188,11 +188,12 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     {
         ArgumentNullException.ThrowIfNull(screen);
         ArgumentNullException.ThrowIfNull(message);
-        if (AgentEditor.Read(screen, Prompt.Mark) is not { } editor) return 0;
+        // The program says under its editor that it keeps messages. Without that, such a row is of a conversation.
+        if (AgentEditor.Read(screen, Prompt.Mark) is not { } editor || !screen.Rows.Skip(screen.CursorRow + 1).Any(static row => row.TrimStart().StartsWith("Press up to edit queued messages", StringComparison.Ordinal))) return 0;
         var count = 0;
         for (var row = screen.CursorRow - editor.Row - 2; row >= 0 && KeptLine().Match(screen.Rows[row]) is { Success: true } kept; row--)
         {
-            if (kept.Groups[1].Value == message) count++;
+            if (kept.Groups[1].Value == message.Trim()) count++;
         }
         return count;
     }
@@ -240,7 +241,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
                 }
                 if (route == Route.Server && _shown is { } shown) Show(shown);
                 // What contradicts the conversation that is open stops what is sent to it at once; it is left later.
-                Carry(output => _conversation.Doubted(route == Route.Server ? Elsewhere(told) : _withoutState > 0, output));
+                Carry(output => _conversation.Doubted(_withoutState > 0 || Told(told, _conversation.IsNameless) || (route == Route.Server && Elsewhere(told)), output));
                 if (route == Route.Server && Astray(told)) (route, _) = (Route.Documented, LeaveServer(CancellationToken.None));
                 if (route == Route.Documented) Read(agent, told);
                 Carry(_conversation.Tick);
@@ -259,11 +260,13 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
         return _elsewhere >= LooksWithoutState;
     }
 
-    private bool Elsewhere(string? told)
+    private bool Elsewhere(string? told) => Told(told, _conversation.IsElsewhere);
+
+    private static bool Told(string? told, Func<JsonElement, bool> says)
     {
         if (told is null) return false;
         using var document = JsonDocument.Parse(told);
-        return _conversation.IsElsewhere(document.RootElement);
+        return says(document.RootElement);
     }
 
     // What the command of the settings last wrote: the state of the program, as one JSON object. Null when there is
@@ -329,7 +332,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
         // started has no file until its first message: nothing was said in it. One that held something has lost its file.
         bool held;
         lock (_gate) held = _conversation.HasRecord;
-        if (record.State == AppendedState.Unreadable || (record.State == AppendedState.Missing && held)) return;
+        if (record.State == AppendedState.Unreadable || (held && !AntigravityConversation.IsRecord(record.Lines))) return;
         (_transcript, _transcriptEpoch, _absent) = (file, epoch, record.State == AppendedState.Missing ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() : null);
         Carry(output => _conversation.Lines(record.Lines, record: true, record.Cut, output));
     }

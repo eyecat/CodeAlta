@@ -242,6 +242,39 @@ public sealed class TerminalAgentTests
     }
 
     [TestMethod]
+    [DataRow("right")]
+    [DataRow("wrong")]
+    public async Task ARowThatIsRecordedAgainWhileTheRecordIsReadAgainIsKept(string text)
+    {
+        using var fixture = new Fixture();
+        await fixture.Open();
+        static string Recorded(string id, string text) => "{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"" + id + "\",\"role\":\"user\",\"text\":\"" + text + "\"}]}";
+        fixture.Emit("{\"type\":\"lost\",\"epoch\":1}");
+        var first = await fixture.Take("branch");
+        fixture.Emit(Recorded("b", "wrong"), "{\"type\":\"lost\",\"epoch\":1}");
+        fixture.Agent.Result((string)first["id"]!, Json("{\"status\":\"ok\",\"entries\":[]}"));
+        var second = await fixture.Take("branch");
+        fixture.Emit(Recorded("b", text), Recorded("c", "later"));
+        fixture.Agent.Result((string)second["id"]!, Json("{\"status\":\"ok\",\"entries\":[]}"));
+        await Until(() => fixture.Agent.State().Consistent, "The rows of the second reading");
+        CollectionAssert.AreEqual(new[] { text, "later" }, fixture.Agent.Read(0).Rows.Select(static row => row.Text).ToArray());
+    }
+
+    [TestMethod]
+    public async Task WhatIsGivenLateSaysHowLongItWaited()
+    {
+        var clock = new SpeechTestClock();
+        using var fixture = new Fixture(clock);
+        await fixture.Open();
+        var sending = fixture.Agent.SendAsync(fixture.Agent.State().Generation, "hello");
+        clock.Advance(TimeSpan.FromSeconds(2));
+        var given = await fixture.Take("send");
+        Assert.AreEqual(2000L, (long)given["waited"]!);
+        fixture.Agent.Result((string)given["id"]!, Json("{\"status\":\"delivered\"}"));
+        Assert.AreEqual("delivered", (await sending.WithinAsync(Patience)).Status);
+    }
+
+    [TestMethod]
     public async Task WhatTheAgentDoesNotTakeInTimeIsNeverGivenToItAndDoesNotPileUp()
     {
         var clock = new SpeechTestClock();
@@ -273,10 +306,19 @@ public sealed class TerminalAgentTests
         Ask("warm");
         Assert.AreEqual(new AgentOption("o0", "Red", "warm"), fixture.Agent.State().Question!.Options.Single());
         // A letter that draws nothing makes an answer look like another one.
-        foreach (var (description, label) in new[] { ("warm", "R\\u200Bed"), ("wa\\u202Erm", "Red"), ("warm", "Red\\u3164") })
+        foreach (var (description, label) in new[] { ("warm", "R\\u200Bed"), ("wa\\u202Erm", "Red"), ("warm", "Red\\u3164"), ("warm", "R\\uFE0Fed"), ("warm", "Red\\uDB40\\uDD00") })
         {
             Ask(description, label);
             Assert.IsNull(fixture.Agent.State().Question, label);
+        }
+        // What only colors a symbol is seen.
+        Ask("warm", "\u2764\uFE0F Red");
+        Assert.IsNotNull(fixture.Agent.State().Question);
+        // Two answers that read the same are not two answers.
+        foreach (var (one, other, offered) in new[] { ("Caf\u00e9", "Cafe\u0301", false), ("Red", "R ed", false), ("Red", "Rad", true) })
+        {
+            fixture.Emit("{\"type\":\"state\",\"epoch\":1,\"asking\":true,\"question\":{\"id\":\"q\",\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[{\"id\":\"o0\",\"label\":\"" + one + "\",\"description\":\"\"},{\"id\":\"o1\",\"label\":\"" + other + "\",\"description\":\"\"}]}}");
+            Assert.AreEqual(offered, fixture.Agent.State().Question is not null, one + " " + other);
         }
         Ask(new string('x', TerminalAgent.MaximumOptionText + 1));
         Assert.IsTrue(fixture.Agent.State() is { State: "asking", Question: null });

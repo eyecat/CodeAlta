@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -541,8 +542,8 @@ internal sealed partial class DesktopTerminal : IDisposable
             {
                 _arrived = true;
                 var count = decoder.GetChars(bytes, 0, read, characters, 0, flush: false);
-                // The start of a letter alone is not on the screen: its rest comes next.
-                if (count > 0) Accept(characters.AsSpan(0, count));
+                // The start of a letter is not on the screen: its rest comes next, whether or not something came before it.
+                if (count > 0) Accept(characters.AsSpan(0, count), Rune.DecodeLastFromUtf8(bytes.AsSpan(0, read), out _, out _) == OperationStatus.NeedMoreData);
             }
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException)
@@ -555,14 +556,14 @@ internal sealed partial class DesktopTerminal : IDisposable
         Finish(code);
     }
 
-    private void Accept(ReadOnlySpan<char> text)
+    private void Accept(ReadOnlySpan<char> text, bool unfinished)
     {
         bool listed;
         lock (_gate)
         {
             _lastOutput = _time.GetTimestamp();
             _screen.Write(text);
-            _arrived = false;
+            _arrived = unfinished;
             _history.Append(text);
             if (_history.Full && _screen.AtRest) _history.Cut(_columns, _rows, _screen.Modes());
             (listed, _listed) = (_listed, false);

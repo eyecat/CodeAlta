@@ -474,14 +474,66 @@ public sealed class DesktopTerminalAgentsTests
             }
             Assert.AreEqual(HttpStatusCode.OK, await Hook("SessionStart", "\"source\":\"startup\""));
             Assert.AreEqual(HttpStatusCode.OK, await Hook("PreToolUse", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"},\"tool_use_id\":\"t1\""));
+            // From here on a file is being read, and every hook waits for it as long as one does.
+            Assert.IsTrue(entered.Wait(TestTime.Seconds(30)));
             var asked = Hook("PermissionRequest", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}");
             await WaitFor(() => agent.State() is { State: "asking", Question.Text: "$ ls" });
-            Assert.IsTrue(entered.IsSet, "a file was being read all the while");
             Assert.IsFalse(asked.IsCompleted);
             await link.DisposeAsync().AsTask().WithinAsync(ClaudeLink.EndPatience * 2 + TestTime.Seconds(5));
             try { await asked; }
             catch (HttpRequestException) { /* The address is closed: Claude Code goes on without the hook. */ }
             Assert.IsFalse(going.IsSet);
+        }
+        finally
+        {
+            going.Set();
+            await link.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    public async Task AQuestionEndsTheMessageOnItsWayBeforeTheTranscriptIsRead()
+    {
+        await using var fixture = new Fixture();
+        var (terminal, _, _) = fixture.StartPi();
+        using var going = new ManualResetEventSlim(true);
+        using var entered = new ManualResetEventSlim();
+        var link = ClaudeLink.Start(fixture.Folder, "secret", null)!;
+        try
+        {
+            link.Reading = () => { if (!going.IsSet) entered.Set(); going.Wait(); };
+            var agent = new TerminalAgent(terminal, new ClaudeTerminalAgentAdapter(), "0123456789abcdef", "secret", Environment.ProcessId, TimeProvider.System, static _ => 1000);
+            link.Bind(agent);
+            using var http = new HttpClient();
+            async Task Hook(string name, string fields)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Post, link.Url) { Content = new StringContent("{\"hook_event_name\":\"" + name + "\",\"session_id\":\"s1\",\"transcript_path\":" + JsonSerializer.Serialize(Path.Combine(fixture.Folder, "s1.jsonl")) + "," + fields + "}", Encoding.UTF8, "application/json") };
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "secret");
+                try { (await http.SendAsync(request)).Dispose(); }
+                catch (HttpRequestException) { /* The link ended with the test. */ }
+            }
+            await Hook("SessionStart", "\"source\":\"startup\"");
+            await WaitFor(() => agent.State().Consistent);
+            var program = fixture.Programs[^1];
+            const string rule = "────────────────────────────────────────";
+            void Editor(string text) => program.Show("\u001b[?2004h\u001b[H\u001b[2J" + rule + "\r\n❯\u00a0" + text + "\r\n" + rule + "\u001b[2;" + (3 + text.Length) + "H");
+            Editor("");
+            await WaitFor(() => terminal.ReadScreen() is { CursorRow: 1, CursorColumn: 2 } screen && screen.Rows[2].StartsWith(rule, StringComparison.Ordinal));
+            var sending = agent.SendAsync(agent.State().Generation, "Hello");
+            await WaitFor(() => program.Typed == "\u001b[200~Hello\u001b[201~");
+            // The transcript no longer answers: the hook that asks waits for it, and what it asks is not known yet.
+            going.Reset();
+            Assert.IsTrue(entered.Wait(TestTime.Seconds(30)));
+            var asked = Hook("PermissionRequest", "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}");
+            var before = await sending.ContinueWith(_ => agent.State().State, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).WithinAsync(TestTime.Seconds(30));
+            Assert.AreEqual(new AgentSendResult("uncertain", "pasted_not_submitted"), await sending);
+            Assert.AreNotEqual("asking", before);
+            Editor("Hello");
+            await WaitFor(() => agent.State().State == "asking");
+            Assert.IsFalse(program.Typed.Contains('\r', StringComparison.Ordinal));
+            going.Set();
+            await link.DisposeAsync();
+            await asked.WithinAsync(TestTime.Seconds(30));
         }
         finally
         {

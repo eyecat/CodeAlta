@@ -135,7 +135,7 @@ public sealed class AntigravityLinkTests
         {
             Editor();
             Listen();
-            Tell("idle");
+            Tell("idle", First);
             Log($"I conversation_manager.go:2297] Streaming conversation {First}");
             Frames.Add(Update(steps));
             await WaitFor(() => Agent.State() is { Consistent: true, SessionId: First });
@@ -158,6 +158,9 @@ public sealed class AntigravityLinkTests
 
         /// <summary>Draws the editor of the program with a text, the cursor after it.</summary>
         public void Editor(string text = "", char mark = '>', string kept = " Agent") => Program.Show("\u001b[?2004h\u001b[H\u001b[2J" + kept + "\r\n" + Rule + "\r\n" + mark + " " + text + "\r\n" + Rule + "\u001b[3;" + (3 + text.Length) + "H");
+
+        /// <summary>Draws the empty editor while the program keeps a message for later, and says so.</summary>
+        public void Keeping(string text) => Program.Show("\u001b[H\u001b[2J▸ " + text + " (alt+m to send immediately)\r\n" + Rule + "\r\n>\r\n" + Rule + "\r\n  Press up to edit queued messages\u001b[3;3H");
 
         /// <summary>Draws a screen without an editor.</summary>
         public void Question() => Program.Show("\u001b[H\u001b[2J" + Rule + "\r\nQuestion 1/1: Pick one?\r\n> 1. red\r\n  2. blue\u001b[3;1H");
@@ -295,6 +298,7 @@ public sealed class AntigravityLinkTests
         // Console shows another conversation, then this one again: the update that waits names the one that is shown.
         foreach (var (shown, streams) in new[] { (second, 2), (First, 3) })
         {
+            fixture.Tell("idle", shown);
             fixture.Log($"I conversation_manager.go:2297] Streaming conversation {shown}");
             await WaitFor(() => fixture.Streams == streams);
             fixture.Frames.Add(Fixture.Update(Said("now")));
@@ -319,6 +323,7 @@ public sealed class AntigravityLinkTests
         for (var number = 2; number <= 6; number++)
         {
             var shown = First.Replace('1', (char)('0' + number));
+            fixture.Tell("idle", shown);
             fixture.Log($"I conversation_manager.go:2297] Streaming conversation {shown}");
             await WaitFor(() => fixture.Streams == number);
             fixture.Frames.Add(Fixture.Update());
@@ -434,7 +439,7 @@ public sealed class AntigravityLinkTests
             await WaitFor(() => fixture.Program.Typed.EndsWith('\r'));
             await Task.Delay(TestTime.Milliseconds(300));
             Assert.IsFalse(sending.IsCompleted);
-            if (kept) fixture.Editor(kept: "▸ later (alt+m to send immediately)");
+            if (kept) fixture.Keeping("later");
             else fixture.Editor();
             Assert.AreEqual(kept ? "queued" : "uncertain", (await sending.WithinAsync(TestTime.Seconds(60))).Status);
             Assert.AreEqual(1, fixture.Program.Typed[before..].Count(static letter => letter == '\r'));
@@ -485,6 +490,13 @@ public sealed class AntigravityLinkTests
         await Task.Delay(AntigravityLink.LogPace * 4);
         Assert.IsFalse(fixture.Agent.State().Consistent);
         Assert.AreNotEqual("delivered", (await fixture.Agent.SendAsync(fixture.Agent.State().Generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
+        // Nor is one whose file was emptied.
+        foreach (var content in new[] { string.Empty, "\n", "not json\n" })
+        {
+            File.WriteAllText(fixture.Transcript, content);
+            await Task.Delay(AntigravityLink.LogPace * 4);
+            Assert.IsFalse(fixture.Agent.State().Consistent, content);
+        }
         File.WriteAllText(fixture.Transcript, Recorded(0, "back", DateTime.UtcNow));
         await WaitFor(() => fixture.Agent.State().Consistent && fixture.Agent.Read(0).Rows.Single().Text == "back");
     }
@@ -512,6 +524,52 @@ public sealed class AntigravityLinkTests
         Assert.AreEqual("refused", (await fixture.Agent.SendAsync(generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
         Assert.AreEqual(string.Empty, fixture.Program.Typed);
         await WaitFor(() => fixture.Agent.State() is { SessionId: second, Consistent: true, Limited: true });
+    }
+
+    [TestMethod]
+    [DataRow(true, "{\"version\":\"1.6.4\",\"agent_state\":\"idle\",\"conversation_id\":\"\"}", DisplayName = "With its server, no conversation")]
+    [DataRow(false, "{\"version\":\"9.9.9\",\"agent_state\":\"idle\",\"conversation_id\":\"\"}", DisplayName = "No conversation")]
+    [DataRow(true, "{}", DisplayName = "With its server, nothing")]
+    [DataRow(false, null, DisplayName = "A conversation of a name that is too long")]
+    public async Task NothingIsSentWhileTheStateDoesNotNameTheConversation(bool served, string? state)
+    {
+        await using var fixture = new Fixture();
+        var version = served ? "1.6.4" : "9.9.9";
+        if (served) await fixture.Serve();
+        else
+        {
+            fixture.Editor();
+            fixture.Tell("idle", First, version);
+            await WaitFor(() => fixture.Agent.State() is { Consistent: true, Limited: true, SessionId: First });
+        }
+        var generation = fixture.Agent.State().Generation;
+        if (served)
+        {
+            fixture.Frames.Add(Fixture.Update(Asking, running: true));
+            await WaitFor(() => fixture.Agent.State().Question is not null);
+            var question = fixture.Agent.State().Question!.Id;
+            fixture.Garble(state!);
+            await Task.Delay(AntigravityLink.LogPace * 3);
+            Assert.AreEqual("refused", (await fixture.Agent.AnswerAsync(generation, question, "allow").WithinAsync(TestTime.Seconds(30))).Status);
+        }
+        else
+        {
+            fixture.Garble(state ?? "{\"version\":\"9.9.9\",\"agent_state\":\"idle\",\"conversation_id\":\"" + new string('1', 129) + "\"}");
+            await Task.Delay(AntigravityLink.LogPace * 3);
+            Assert.AreEqual((First, generation), (fixture.Agent.State().SessionId, fixture.Agent.State().Generation), "it is no other conversation");
+            Assert.AreEqual("refused", (await fixture.Agent.SendAsync(generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
+        }
+        Assert.AreEqual((0, string.Empty), (fixture.Answers.Count, fixture.Program.Typed));
+        // The state names it again: it takes messages.
+        fixture.Tell("idle", First, version);
+        if (served) fixture.Frames.Add(Fixture.Update());
+        await WaitFor(() => fixture.Agent.State() is { Consistent: true, SessionId: First });
+        if (served) return;
+        await Task.Delay(AntigravityLink.LogPace * 3);
+        var sending = fixture.Agent.SendAsync(fixture.Agent.State().Generation, "hello");
+        await WaitFor(() => fixture.Program.Typed == "\u001b[200~hello\u001b[201~");
+        fixture.Editor("typed hello");
+        Assert.AreEqual("uncertain", (await sending.WithinAsync(TestTime.Seconds(60))).Status);
     }
 
     [TestMethod]

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -139,6 +140,7 @@ internal sealed class TerminalAgent
     {
         public readonly JsonObject Command = command;
         public readonly TaskCompletionSource<JsonElement> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public long At;
         public bool Sent;
     }
 
@@ -575,14 +577,16 @@ internal sealed class TerminalAgent
     {
         added = false;
         var id = Text(entry, "id");
-        if (string.IsNullOrEmpty(id) || _rows.Any(row => row.EntryId == id)) return null;
+        if (string.IsNullOrEmpty(id)) return null;
         var role = Text(entry, "role");
-        AgentRow? row = null;
-        if (entry.TryGetProperty("live", out var liveValue) && liveValue.ValueKind == JsonValueKind.Number && liveValue.TryGetInt64(out var live)) row = _rows.FirstOrDefault(candidate => candidate.Live == live);
+        var row = _rows.FirstOrDefault(known => known.EntryId == id);
+        // Told again while the record is read again: what was held of it is from before, and this is not.
+        if (row is not null && (!append || row.SinceLoad || _loadingGeneration != _generation)) return null;
+        if (entry.TryGetProperty("live", out var liveValue) && liveValue.ValueKind == JsonValueKind.Number && liveValue.TryGetInt64(out var live)) row ??= _rows.FirstOrDefault(candidate => candidate.Live == live);
         if (role == "toolResult")
         {
             var call = Text(entry, "toolCallId");
-            row = _rows.FirstOrDefault(candidate => candidate.ToolCallId == call && candidate.EntryId is null);
+            row ??= _rows.FirstOrDefault(candidate => candidate.ToolCallId == call && candidate.EntryId is null);
             added = row is null;
             row ??= Insert(new AgentRow { Key = "e:" + id, Role = "tool", ToolCallId = call, ToolName = Text(entry, "toolName") }, append);
             row.IsError = Flag(entry, "isError");
@@ -730,6 +734,8 @@ internal sealed class TerminalAgent
         foreach (var pending in _queue)
         {
             pending.Sent = true;
+            // What answers it knows from this how long it is still waited for.
+            pending.Command["waited"] = (long)_time.GetElapsedTime(pending.At).TotalMilliseconds;
             commands.Add(pending.Command.DeepClone());
         }
         _queue.Clear();
@@ -753,7 +759,7 @@ internal sealed class TerminalAgent
         if (_commands.Count >= MaximumPendingCommands) return Task.FromException<JsonElement>(new InvalidOperationException("Too many commands wait for the agent."));
         var id = Launch[..8] + "-" + (++_commandNumber).ToString(System.Globalization.CultureInfo.InvariantCulture);
         command["id"] = id;
-        var pending = new Pending(command);
+        var pending = new Pending(command) { At = _time.GetTimestamp() };
         _commands[id] = pending;
         _queue.Add(pending);
         _wake.TrySetResult();
@@ -927,7 +933,7 @@ internal sealed class TerminalAgent
         var (title, text) = (Text(question, "title") ?? string.Empty, Text(question, "text") ?? string.Empty);
         var kind = Text(question, "kind") == "choice" ? "choice" : "permission";
         // What cannot be seen would make two things look alike.
-        whole &= !title.Any(Hidden) && !text.Any(Hidden) && !options.Exists(static option => option.Label.Any(Hidden) || option.Description.Any(Hidden));
+        whole &= !HasHidden(title) && !HasHidden(text) && !options.Exists(option => HasHidden(option.Label) || HasHidden(option.Description) || options.Exists(other => other != option && LooksSame(other.Label, option.Label)));
         return !whole || title.Length > MaximumOptionText || text.Length == 0 || text.Length > MaximumQuestionText || (kind == "choice" && options.Count == 0) ? null
             : new AgentQuestion(id, kind, title, text, options);
     }
@@ -937,6 +943,30 @@ internal sealed class TerminalAgent
         => (char.IsControl(letter) && letter is not ('\n' or '\t')) || (char.IsWhiteSpace(letter) && letter is not (' ' or '\n' or '\t')) || char.GetUnicodeCategory(letter) == System.Globalization.UnicodeCategory.Format
             // Letters that are blank, and the first half of the tags no font draws.
             || letter is '\u034F' or '\u115F' or '\u1160' or '\u3164' or '\uFFA0' or '\uDB40';
+
+    /// <summary>Whether a text holds something that draws nothing. What only gives a symbol its colors is drawn with it.</summary>
+    internal static bool HasHidden(string text)
+    {
+        var symbol = false;
+        foreach (var rune in text.EnumerateRunes())
+        {
+            var kind = Rune.GetUnicodeCategory(rune);
+            if (rune.Value is 0xFE0E or 0xFE0F ? !symbol : IsIgnored(rune) || (rune.IsBmp && Hidden((char)rune.Value))) return true;
+            symbol = kind == System.Globalization.UnicodeCategory.OtherSymbol;
+        }
+        return false;
+    }
+
+    /// <summary>Whether two texts cannot be told apart by who reads them: the same letters, but for their blanks and what draws nothing.</summary>
+    internal static bool LooksSame(string left, string right) => Drawn(left) == Drawn(right);
+
+    private static string Drawn(string text)
+        => string.Concat(text.EnumerateRunes().Where(static rune => !Rune.IsWhiteSpace(rune) && !IsIgnored(rune) && !(rune.IsBmp && Hidden((char)rune.Value)))).Normalize();
+
+    // What Unicode says to draw nothing for, beside what Hidden names.
+    private static bool IsIgnored(Rune rune)
+        => Rune.GetUnicodeCategory(rune) == System.Globalization.UnicodeCategory.Format
+            || rune.Value is (>= 0xFE00 and <= 0xFE0F) or (>= 0x180B and <= 0x180F) or 0x17B4 or 0x17B5 or 0x2065 or (>= 0xFFF0 and <= 0xFFF8) or (>= 0xE0000 and <= 0xE0FFF);
 
     private static string? ModelOf(JsonElement item)
         => item.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object ? Text(model, "id") : null;

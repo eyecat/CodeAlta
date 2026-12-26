@@ -184,7 +184,7 @@ public sealed class CodexConversationTests
         var late = reader.Server("{\"id\":" + slow["id"]!.ToJsonString() + ",\"error\":{\"code\":-32600,\"message\":\"no active turn\"}}", forwarded: false);
         Assert.AreEqual((0, 0, 0), (late.Requests.Count, late.Results.Count, late.Events.Count));
         var inTime = reader.Command("{\"id\":\"k6\",\"type\":\"send\",\"epoch\":1,\"text\":\"slow\"}").Requests.Single();
-        reader.Now += CodexConversation.OwnPatience;
+        reader.Now += CodexConversation.OwnPatience - 1;
         Assert.AreEqual(1, reader.Server("{\"id\":" + inTime["id"]!.ToJsonString() + ",\"result\":{\"turnId\":\"u1\"}}", forwarded: false).Results.Count);
     }
 
@@ -461,11 +461,20 @@ public sealed class CodexConversationTests
 
         // Every page is waited for from the time the record was asked for.
         var slow = reader.Command("{\"id\":\"k2\",\"type\":\"branch\",\"epoch\":1,\"count\":3}").Requests.Single();
-        reader.Now += CodexConversation.OwnPatience - 1;
+        // The host stops waiting then, whatever the relay counts.
+        var patience = (int)TerminalAgent.CommandPatience.TotalMilliseconds;
+        reader.Now += patience - 1;
         string Page(JsonObject asked) => "{\"id\":" + asked["id"]!.ToJsonString() + ",\"result\":{\"nextCursor\":\"c1\",\"data\":[]}}";
         var paged = reader.Server(Page(slow), forwarded: false).Requests.Single();
-        reader.Now += 2;
+        reader.Now += 1;
         var expired = reader.Server(Page(paged), forwarded: false);
         Assert.AreEqual((0, 0), (expired.Requests.Count, expired.Results.Count));
+        // It counts from when the host asked, which can be before the relay was given it.
+        foreach (var (left, pages) in new[] { (1, 1), (0, 0), (-1000, 0) })
+        {
+            var delayed = reader.Command("{\"id\":\"k3\",\"type\":\"branch\",\"epoch\":1,\"count\":3,\"waited\":2000}").Requests.Single();
+            reader.Now += patience - 2000 - left;
+            Assert.AreEqual(pages, reader.Server(Page(delayed), forwarded: false).Requests.Count, left + " ms are left");
+        }
     }
 }
