@@ -456,7 +456,7 @@ terminal with Console only.
 - Open from it: a program can change its screen between the last look and the key, which the host cannot exclude; file
   sharing on Windows is untried.
 - [x] Third review, of those fixes (2026-12-25): 5 of the 21 corrected, 16 in part, 12 blockers (B1 to B12) and 8
-  follow-ups (F1 to F8). The blockers are fixed. Enter: the rows, their indentation, the place where a line wraps and
+  follow-ups (F1 to F8). What was done for the blockers, which the fourth review found to be fixed in part. Enter: the rows, their indentation, the place where a line wraps and
   the cursor are compared with what the message draws in that width, and what a screen does not show (a tab, blanks
   before the end of a line) leaves the message in Console; a message with control characters is refused; what ends a
   message (a question, another conversation) ends it also while it waits to be written. Answers: Console showing its
@@ -472,3 +472,18 @@ terminal with Console only.
   stays in use is not deleted later), F8 (a transcript that grows is hashed at each look). A command allowed in Chat
   that runs for more than eight seconds is reported as not known, since Claude Code says whose answer it took only
   with the result.
+- [x] Fourth review, of the two code commits of those fixes (2026-12-25): 2 of 16 items corrected, 14 in part, 18
+  findings (C1 to C18), fixed as follows. Enter: rows are compared with the width and the breaks measured for each
+  agent, other blanks than spaces are seen, and a letter whose bytes are still arriving holds the key back. Hooks: one
+  that asks or changes the session ends the message on its way before the transcript is read. Answers: where an answer
+  goes is kept apart from how the question is worded; only what the step took after it, of the same kind, question and
+  option, is its outcome; a call Chat answered is not matched again. Conversations: a state that names none stops
+  sending; an emptied transcript is not a record; a session that ended while it was in doubt does not come back.
+  Delivery: a message counts only when it is dated from Enter on, and blanks in front of it are compared where the
+  agent keeps them (the live runs showed that Antigravity never does, and Claude Code not in a queued message). Options that
+  look the same are left to Console. The page says what was asked and answered, and keeps nothing of answers that were
+  taken. Codex and the host count the same deadline.
+- Not a defect: C11 held that a file `.claude/commands/clear.md` must not make `/clear` a command of the files. Claude
+  Code 2.1.358 runs that file for `/clear`, so Enter is right.
+- Open from it: two events in the same second of an Antigravity transcript cannot be told apart. These fixes were not
+  reviewed independently.
