@@ -53,7 +53,7 @@ public sealed class TerminalAgentTests
             var limit = DateTime.UtcNow + Patience;
             while (DateTime.UtcNow < limit)
             {
-                using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+                using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)); // not a limit: one look of the loop, whose limit is Patience
                 JsonArray commands;
                 try { commands = await Agent.PollAsync(stop.Token); }
                 catch (OperationCanceledException) { continue; }
