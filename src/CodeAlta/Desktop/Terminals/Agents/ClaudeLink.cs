@@ -178,25 +178,35 @@ internal sealed class ClaudeLink : ITerminalAgentRelay
         // The program can be faster than what starts it: what it says first waits for the agent it is said of.
         await _agent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         // What ends a message on its way ends it now, however long the transcript takes to be read.
-        var coming = false;
+        var coming = ClaudeComing.Nothing;
         Carry(output => coming = _conversation.Coming(hook, output));
         // What Claude Code recorded before it posted the hook comes first: the message of the user before the
         // answer the hook shows, a result before what follows it.
         try { await CatchUpAsync(CatchUpPatience, cancellationToken).ConfigureAwait(false); }
-        catch (Exception) when (coming)
+        catch (Exception) when (coming != ClaudeComing.Nothing)
         {
             // This hook is lost, and what Chat sends does not wait for it.
-            Carry(_ => _conversation.Came());
+            Carry(_ => _conversation.Came(coming));
             throw;
         }
         if (question is not null) _held[question] = held!;
-        Carry(output =>
+        try
         {
-            if (coming) _conversation.Came();
-            _conversation.Hook(hook, question, output);
-            // One of a conversation that was left is no question of this one.
-            if (question is not null && !_conversation.Asks(question)) output.Settled.Add(question);
-        });
+            Carry(output =>
+            {
+                _conversation.Came(coming);
+                _conversation.Hook(hook, question, output);
+                // One of a conversation that was left is no question of this one.
+                if (question is not null && !_conversation.Asks(question)) output.Settled.Add(question);
+            });
+        }
+        catch (Exception) when (question is not null)
+        {
+            // It could not be read: its request ends, and Console asks alone.
+            _held.TryRemove(question, out _);
+            Carry(output => _conversation.Answered(question, output));
+            throw;
+        }
         if (!asks)
         {
             Answer(context, 200);

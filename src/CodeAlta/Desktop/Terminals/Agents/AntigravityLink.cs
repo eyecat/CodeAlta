@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -96,7 +97,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     private AppendedFile? _transcript;
     private string? _shown, _told;
     private long _introduced, _transcriptEpoch = -1;
-    private int _withoutState, _withoutEditor, _withoutLog, _elsewhere;
+    private int _withoutState, _unnamed, _withoutEditor, _elsewhere;
     // When the transcript that is followed was found not to be there yet, in milliseconds since 1970.
     private long? _absent;
     private long _sequence;
@@ -211,7 +212,6 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
             {
                 var log = _log.Fresh();
                 if (log.State == AppendedState.Rewritten) log = _log.Record();
-                _withoutLog = log.State == AppendedState.Read ? 0 : _withoutLog + 1;
                 foreach (var line in log.Lines)
                 {
                     if (!_port.Task.IsCompleted && PortLine().Match(line) is { Success: true } port && int.TryParse(port.Groups[1].Value, out var number) && number is > 0 and < 65536) _port.TrySetResult(number);
@@ -241,7 +241,12 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
                 }
                 if (route == Route.Server && _shown is { } shown) Show(shown);
                 // What contradicts the conversation that is open stops what is sent to it at once; it is left later.
-                Carry(output => _conversation.Doubted(_withoutState > 0 || Told(told, _conversation.IsNameless) || (route == Route.Server && Elsewhere(told)), output));
+                Carry(output =>
+                {
+                    var unnamed = _withoutState > 0 || Told(told, _conversation.IsNameless);
+                    _unnamed = unnamed ? _unnamed + 1 : 0;
+                    _conversation.Doubted(unnamed || (route == Route.Server && Elsewhere(told)), output);
+                });
                 if (route == Route.Server && Astray(told)) (route, _) = (Route.Documented, LeaveServer(CancellationToken.None));
                 if (route == Route.Documented) Read(agent, told);
                 Carry(_conversation.Tick);
@@ -251,14 +256,17 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     }
 
     // Whether the conversation the server is asked for is no longer known to be the one the interface shows: the
-    // program says that it shows another one, for longer than one change takes to be in its log and its state, or it
-    // says nothing any more in either.
+    // program says that it shows another one, or does not say which, for longer than one change takes to be in its log
+    // and its state. The log says nothing while nothing changes, so that it can be read is no sign of life.
     private bool Astray(string? told)
     {
-        if (told is null) return _withoutLog >= LooksWithoutState;
+        if (IsUnnamed(told)) return true;
         lock (_gate) _elsewhere = Elsewhere(told) ? _elsewhere + 1 : 0;
         return _elsewhere >= LooksWithoutState;
     }
+
+    // Whether the program did not say for a while which conversation it shows.
+    private bool IsUnnamed([NotNullWhen(false)] string? told) => told is null || _unnamed >= LooksWithoutState;
 
     private bool Elsewhere(string? told) => Told(told, _conversation.IsElsewhere);
 
@@ -298,7 +306,7 @@ internal sealed partial class AntigravityLink : ITerminalAgentRelay
     // Without the server: the state says which conversation is shown, and its transcript is the record.
     private void Read(TerminalAgent agent, string? told)
     {
-        if (told is null)
+        if (IsUnnamed(told))
         {
             Carry(_conversation.Lost);
             return;

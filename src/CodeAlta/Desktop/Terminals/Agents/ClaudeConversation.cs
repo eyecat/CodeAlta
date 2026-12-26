@@ -19,6 +19,17 @@ internal sealed class ClaudeOutput
     public TypedMessage? Typed { get; set; }
 }
 
+/// <summary>What a hook that is not read yet holds up.</summary>
+internal enum ClaudeComing
+{
+    /// <summary>Nothing.</summary>
+    Nothing,
+    /// <summary>It asks something in the session that is shown: no message is taken until it is read.</summary>
+    Question,
+    /// <summary>It can change which session is shown: no message and no answer is taken until it is read.</summary>
+    Session,
+}
+
 /// <summary>
 /// What the host understands of a running Claude Code: the hooks it posts (its own interface, given for one launch
 /// with <c>--settings</c>) and the lines it appends to its transcript. It holds no connection and reads no file: the
@@ -48,6 +59,8 @@ internal sealed class ClaudeConversation
     /// answered, and any other.
     /// </summary>
     internal const int LooksAfterAnswer = 3, LooksWithoutQuestion = 10;
+    /// <summary>The most calls Chat answers a question about in one launch: none is forgotten, and any more are answered in Console.</summary>
+    internal const int MaximumAnswers = 4096;
     private const string Denial = "The user denied this in CodeAlta.";
 
     private sealed class Writing(long live)
@@ -67,6 +80,8 @@ internal sealed class ClaudeConversation
         public readonly string Id = id;
         public readonly (string? Owner, string Tool, string Input) About = (owner, tool, input);
         public string? Call;
+        // What Chat can show of it, which it does once its call is known.
+        public (JsonObject? Shown, string? Input, IReadOnlyList<string> Labels) Offer = (null, null, []);
         public JsonObject? Shown;
         public string? Input;
         public IReadOnlyList<string> Labels = [];
@@ -98,8 +113,9 @@ internal sealed class ClaudeConversation
     private string? _session, _path, _model;
     private long _epoch, _live;
     // The calls Chat answered a question about. Another question that looks like it is not about the same call.
+    // It is known for the whole launch: a conversation that is rewritten or resumed can tell the same call again.
     private readonly HashSet<string> _attempted = new(StringComparer.Ordinal);
-    private int _outstanding, _coming;
+    private int _outstanding, _coming, _changing;
     // Whether it is not known which session Console shows, since one that was left said that it starts.
     private bool _open, _announced, _unsure;
     private TypedMessage? _sending;
@@ -136,20 +152,29 @@ internal sealed class ClaudeConversation
     /// A hook came that is not read yet: the transcript is read before it. One that asks something, or says that another
     /// session is shown, ends the message on its way at once, and none is taken until <see cref="Came"/>.
     /// </summary>
-    /// <returns>Whether it is such a hook.</returns>
-    internal bool Coming(JsonElement hook, ClaudeOutput output)
+    /// <returns>What it holds up.</returns>
+    internal ClaudeComing Coming(JsonElement hook, ClaudeOutput output)
     {
         var (name, session) = (Text(hook, "hook_event_name"), Text(hook, "session_id"));
         var asks = name == "PermissionRequest";
-        var left = session is not null && session != _session && _retired.Contains(session);
-        if (name is null || (left && name != "SessionStart") || !(asks || name is "SessionStart" or "SessionEnd" || (session is not null && session != _session))) return false;
-        _coming++;
+        var other = session is not null && session != _session;
+        // What a session that was left asks is nothing, unless that session can be the one that is shown by the time it is read.
+        var left = other && _retired.Contains(session!) && name != "SessionStart" && !(asks && (_unsure || _changing > 0));
+        if (name is null || left || !(asks || other || name is "SessionStart" or "SessionEnd")) return ClaudeComing.Nothing;
+        var coming = asks && !other ? ClaudeComing.Question : ClaudeComing.Session;
+        if (coming == ClaudeComing.Question) _coming++;
+        else _changing++;
         if (_sending is { } sent && sent.Withdraw(out var pasted)) End(pasted ? "uncertain" : "refused", pasted ? "pasted_not_submitted" : asks ? "asking" : "changing", output);
-        return true;
+        return coming;
     }
 
     /// <summary>A hook <see cref="Coming"/> told of is read now.</summary>
-    internal void Came() => _coming--;
+    /// <param name="coming">What it held up.</param>
+    internal void Came(ClaudeComing coming)
+    {
+        if (coming == ClaudeComing.Question) _coming--;
+        else if (coming == ClaudeComing.Session) _changing--;
+    }
 
     /// <summary>Reads one hook of Claude Code.</summary>
     /// <param name="hook">What it posted.</param>
@@ -231,8 +256,8 @@ internal sealed class ClaudeConversation
         {
             if (_calls.Count >= MaximumRemembered) _calls.Clear();
             _calls[called] = (owner, asks, Mark(hook));
-            // The question of this call was told first.
-            if (_questions.FindAll(asked => asked.Call is null && asked.About == _calls[called]) is [var early]) early.Call = called;
+            // The question of this call was told first. A call that has one already, or that Chat answered, is told again.
+            if (IsFree(called) && _questions.FindAll(asked => asked.Call is null && asked.About == _calls[called]) is [var early]) Bind(early, called);
         }
         else if (name is "PostToolUse" or "PostToolUseFailure" or "PermissionDenied")
             Settle(Text(hook, "tool_use_id"), allowed: name != "PermissionDenied", output, chosen: hook.TryGetProperty("tool_response", out var response) ? response : default);
@@ -240,13 +265,9 @@ internal sealed class ClaudeConversation
         {
             var tool = Text(hook, "tool_name") ?? string.Empty;
             var input = Mark(hook);
-            var asked = new Question(question, owner, tool, input);
-            if (_calls.Where(known => known.Value == asked.About && !_attempted.Contains(known.Key) && !_questions.Exists(open => open.Call == known.Key)).Select(static known => known.Key).ToArray() is [var call])
-            {
-                asked.Call = call;
-                // What a sub-agent asks stands in the same Console. It was not tried whether it can be answered for it.
-                if (owner is null) (asked.Shown, asked.Input, asked.Labels) = Asked(question, hook);
-            }
+            // What a sub-agent asks stands in the same Console. It was not tried whether it can be answered for it.
+            var asked = new Question(question, owner, tool, input) { Offer = owner is null ? Asked(question, hook) : (null, null, []) };
+            if (_calls.Where(known => known.Value == asked.About && IsFree(known.Key)).Select(static known => known.Key).ToArray() is [var call]) Bind(asked, call);
             _questions.Add(asked);
             // The key that would send a message would now answer this instead.
             if (_sending is { } waiting && waiting.Withdraw(out var pasted)) End(pasted ? "uncertain" : "refused", pasted ? "pasted_not_submitted" : "asking", output);
@@ -290,6 +311,19 @@ internal sealed class ClaudeConversation
         }
         if (before != Shown()) State(output);
     }
+
+    // Whether a call can be the one of a question that has none: it is of no other, and Chat answered nothing about it.
+    private bool IsFree(string call) => !_attempted.Contains(call) && !_questions.Exists(asked => asked.Call == call) && !_closed.Exists(asked => asked.Call == call);
+
+    private static void Bind(Question question, string call)
+    {
+        question.Call = call;
+        // An answer is remembered by the name of its call.
+        if (call.Length <= 128) (question.Shown, question.Input, question.Labels) = question.Offer;
+    }
+
+    // Whether Chat has something to press for a question.
+    private bool IsOffered(Question question) => question is { Shown: not null, Answer: null, Call: { } call } && _attempted.Count < MaximumAnswers && !_attempted.Contains(call);
 
     private void Open(ClaudeOutput output)
     {
@@ -337,7 +371,7 @@ internal sealed class ClaudeConversation
     }
 
     // What the host was told of what goes on.
-    private (bool Busy, bool Asking, string? Question, bool Answered) Shown() => (Busy, Asking, _questions.Count > 0 ? _questions[0].Id : null, _questions.Count > 0 && _questions[0].Answer is not null);
+    private (bool Busy, bool Asking, string? Question, bool Offered) Shown() => (Busy, Asking, _questions.Count > 0 ? _questions[0].Id : null, _questions.Count > 0 && IsOffered(_questions[0]));
 
     private static string Mark(JsonElement hook)
         => hook.TryGetProperty("tool_input", out var input) ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(input.GetRawText()))) : string.Empty;
@@ -467,8 +501,8 @@ internal sealed class ClaudeConversation
         {
             // A field can be given twice: the dollar is of the first.
             var command = text.Length == 0 && IsCommand(field);
-            var value = field.Value.ValueKind == JsonValueKind.String ? field.Value.GetString()! : field.Value.GetRawText();
-            if (text.Length + value.Length > TerminalAgent.MaximumQuestionText || TerminalAgent.HasHidden(value) || !field.Name.All(static letter => char.IsAsciiLetterOrDigit(letter) || letter is '_' or '-' or '.')) return null;
+            var value = field.Value.ValueKind == JsonValueKind.String ? Written(field.Value) : field.Value.GetRawText();
+            if (value is null || text.Length + value.Length > TerminalAgent.MaximumQuestionText || TerminalAgent.HasHidden(value) || !field.Name.All(static letter => char.IsAsciiLetterOrDigit(letter) || letter is '_' or '-' or '.')) return null;
             var plain = field.Value.ValueKind == JsonValueKind.String && !command;
             // A text that reads as a number, a list or nothing is told from one by its quotes.
             if (plain && (value.Length == 0 || value != value.Trim() || value[0] is '"' or '{' or '[' or '-' || char.IsAsciiDigit(value[0]) || value is "true" or "false" or "null")) value = "\"" + value + "\"";
@@ -545,6 +579,8 @@ internal sealed class ClaudeConversation
         if (!_open || epoch != _epoch) { output.Results.Add((id, Refused("stale"))); return; }
         if (Text(command, "type") == "answer")
         {
+            // Which session Console shows by now is not known.
+            if (_changing > 0) { output.Results.Add((id, Refused("changing"))); return; }
             Answer(id, Text(command, "question") ?? string.Empty, Text(command, "answer") ?? string.Empty, output);
             return;
         }
@@ -552,7 +588,7 @@ internal sealed class ClaudeConversation
         if (TypedMessage.Plain(Text(command, "text") ?? string.Empty) is not { } text) { output.Results.Add((id, Refused("control_characters"))); return; }
         if (text.Trim().Length == 0) { output.Results.Add((id, Refused("empty"))); return; }
         if (_questions.Count > 0) { output.Results.Add((id, Refused("asking"))); return; }
-        if (_coming > 0) { output.Results.Add((id, Refused("changing"))); return; }
+        if (_coming + _changing > 0) { output.Results.Add((id, Refused("changing"))); return; }
         if (_sending is not null) { output.Results.Add((id, Refused("busy"))); return; }
         // Without it, the lines of a message would be typed, and each would be sent on its own.
         if (!pastes) { output.Results.Add((id, Refused("not_ready"))); return; }
@@ -564,7 +600,7 @@ internal sealed class ClaudeConversation
     // the same question in Console. The link says what came of it, once the hook was answered.
     private void Answer(string command, string question, string answer, ClaudeOutput output)
     {
-        if (_questions.Count == 0 || _questions[0].Id != question || _questions[0] is not { Shown: { } shown, Answer: null }) { output.Results.Add((command, Refused("not_asked"))); return; }
+        if (_questions.Count == 0 || _questions[0].Id != question || _questions[0].Shown is not { } shown || !IsOffered(_questions[0])) { output.Results.Add((command, Refused("not_asked"))); return; }
         JsonObject decision;
         string? label = null;
         if (_questions[0].Input is { } given)
@@ -748,7 +784,6 @@ internal sealed class ClaudeConversation
         _tools.Clear();
         _running.Clear();
         _calls.Clear();
-        _attempted.Clear();
         _ahead.Clear();
     }
 
@@ -756,7 +791,7 @@ internal sealed class ClaudeConversation
     {
         var state = new JsonObject { ["busy"] = Busy, ["asking"] = _questions.Count > 0 };
         // The oldest question is the one Console shows first.
-        if (_questions.Count > 0 && _questions[0] is { Shown: { } shown, Answer: null }) state["question"] = shown.DeepClone();
+        if (_questions.Count > 0 && _questions[0].Shown is { } shown && IsOffered(_questions[0])) state["question"] = shown.DeepClone();
         Emit(output, "state", state);
     }
 
@@ -959,5 +994,12 @@ internal sealed class ClaudeConversation
         => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
 
     private static string? Text(JsonElement item, string name)
-        => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? Written(value) : null;
+
+    /// <summary>A text of JSON, or null for one that holds half of a letter and is no text.</summary>
+    internal static string? Written(JsonElement value)
+    {
+        try { return value.GetString(); }
+        catch (InvalidOperationException) { return null; }
+    }
 }

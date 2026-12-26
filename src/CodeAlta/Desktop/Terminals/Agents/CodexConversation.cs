@@ -58,7 +58,7 @@ internal sealed class CodexConversation
     }
 
     private readonly string _prefix;
-    private readonly Func<long> _milliseconds;
+    private readonly Func<long> _milliseconds, _elapsed;
     private readonly Dictionary<string, Asked> _asked = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string?> _prompts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Own> _own = new(StringComparer.Ordinal);
@@ -75,11 +75,13 @@ internal sealed class CodexConversation
     /// <summary>Creates the reader of one launch.</summary>
     /// <param name="prefix">What starts the identifiers of the requests of the host: the interface uses none that starts so.</param>
     /// <param name="milliseconds">The clock, in milliseconds since 1970.</param>
-    internal CodexConversation(string prefix, Func<long> milliseconds)
+    /// <param name="elapsed">The clock the host counts the patience for its commands with, in milliseconds.</param>
+    internal CodexConversation(string prefix, Func<long> milliseconds, Func<long> elapsed)
     {
         ArgumentException.ThrowIfNullOrEmpty(prefix);
         ArgumentNullException.ThrowIfNull(milliseconds);
-        (_prefix, _milliseconds) = (prefix, milliseconds);
+        ArgumentNullException.ThrowIfNull(elapsed);
+        (_prefix, _milliseconds, _elapsed) = (prefix, milliseconds, elapsed);
     }
 
     private bool Asking => _waiting || _prompts.Values.Any(thread => thread is null || thread == _thread);
@@ -495,8 +497,8 @@ internal sealed class CodexConversation
             output.Results.Add((id, Refused("stale")));
             return;
         }
-        // The time it was given to the host's queue: the host counts from there.
-        var given = _milliseconds() - (command.TryGetProperty("waited", out var waited) && waited.ValueKind == JsonValueKind.Number && waited.TryGetInt64(out var since) ? Math.Max(0, since) : 0);
+        // The time it was given to the host's queue: the host counts from there, on the same clock.
+        var given = command.TryGetProperty("given", out var queued) && queued.ValueKind == JsonValueKind.Number && queued.TryGetInt64(out var since) ? since : _elapsed();
         switch (Text(command, "type"))
         {
             case "branch":
@@ -604,7 +606,7 @@ internal sealed class CodexConversation
     // the host said what it knows of it, and a late answer changes nothing.
     private void Expire()
     {
-        var now = _milliseconds();
+        var now = _elapsed();
         foreach (var (key, own) in _own.ToArray())
         {
             if (now - own.At >= OwnPatience && _own.Remove(key)) _late.Add(key);

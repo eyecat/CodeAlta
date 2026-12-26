@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace CodeAlta.Desktop.Terminals.Agents;
 
@@ -35,7 +36,7 @@ internal sealed class AntigravityOutput
 /// is done (<see cref="Lines"/>). That tells no text while it is written and nothing of what a question asks.
 /// </para>
 /// </summary>
-internal sealed class AntigravityConversation
+internal sealed partial class AntigravityConversation
 {
     /// <summary>The most steps that are kept for the record.</summary>
     internal const int MaximumSteps = TerminalAgent.MaximumRows;
@@ -56,19 +57,22 @@ internal sealed class AntigravityConversation
     // A question of a step. A step can ask again, and something else: each question has a name of its own. What it is
     // (Key) names the conversation, the trajectory, the step, the call and how many answers the step took before (Before):
     // where an answer goes. It takes one answer, however what is asked is told again. What is asked (Form) is what the
-    // user read: when it changes, it is asked anew.
-    private sealed record Asked(int Index, string Id, string Key, string Form, int Before, string Trajectory, JsonObject? Shown, string? Question, IReadOnlyList<string> Options);
+    // user read: when it changes, it is asked anew. What the step says it asks (Request) comes back with what it took.
+    private sealed record Asked(int Index, string Id, string Key, string Form, int Before, string Trajectory, string Call, string Request, JsonObject? Shown, string? Question, IReadOnlyList<string> Options);
 
     // What Chat answered a question with. It stays known for the whole launch, whatever became of it: a question that is
     // told again is not answered twice.
-    private sealed class Answering(string command, bool? allows, string? option, string? question, int before)
+    private sealed class Answering(string command, bool? allows, string? option, Asked asked)
     {
         public readonly string Command = command;
         public readonly bool? Allows = allows;
+        // The question the user read. The step can ask something else in the same place, which this answers nothing of.
+        public readonly string Id = asked.Id;
         // How many answers the step had taken: what it took of this one is the next.
-        public readonly int Before = before;
+        public readonly int Before = asked.Before, Index = asked.Index;
+        public readonly string Trajectory = asked.Trajectory, Call = asked.Call, Request = asked.Request;
         // Nobody asks for them once the host was told.
-        public string? Option = option, Question = question;
+        public string? Option = option, Question = asked.Question;
         // When the server took the call; what the step then said of it; whether the host was told.
         public long? Taken;
         public (string Status, string? Reason)? Outcome;
@@ -84,7 +88,7 @@ internal sealed class AntigravityConversation
     private string? _conversation, _trajectory;
     private long _epoch, _live;
     private int _asked, _from;
-    private bool _open, _busy, _loaded, _cut, _pending, _covered, _rewritten, _doubted;
+    private bool _open, _busy, _loaded, _cut, _pending, _covered, _rewritten, _doubted, _named;
     // The conversations that were seen to hold something: a record of one that is gone is not an empty one.
     private readonly HashSet<string> _held = new(StringComparer.Ordinal);
     private string? _transcript, _transcriptOf;
@@ -152,8 +156,8 @@ internal sealed class AntigravityConversation
     internal static bool IsState(JsonElement told)
         => Text(told, "agent_state") is { Length: > 0 } && Text(told, "version") is { Length: > 0 } && Text(told, "conversation_id") is { Length: <= 128 };
 
-    /// <summary>Whether the state names no conversation while one is known: the program has none only before its first prompt.</summary>
-    internal bool IsNameless(JsonElement told) => _conversation is not null && Text(told, "conversation_id") is not { Length: > 0 };
+    /// <summary>Whether the state names no conversation though one was known in this launch: the program has none only before its first prompt.</summary>
+    internal bool IsNameless(JsonElement told) => _named && Text(told, "conversation_id") is not { Length: > 0 };
 
     /// <summary>Whether lines are those of a transcript that holds something: a file that was emptied is not the record of a conversation that had one.</summary>
     internal static bool IsRecord(IReadOnlyList<string> lines)
@@ -163,7 +167,7 @@ internal sealed class AntigravityConversation
             try
             {
                 using var document = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = 64 });
-                if (document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("step_index", out _)) return true;
+                if (IsStep(document.RootElement, out _)) return true;
             }
             catch (JsonException) { }
         }
@@ -191,15 +195,28 @@ internal sealed class AntigravityConversation
             try
             {
                 using var document = JsonDocument.Parse(line, new JsonDocumentOptions { MaxDepth = 64 });
-                if (TimeOf(Text(document.RootElement, "created_at")) is { } at) return at < time - (2 * TimeSlack);
+                if (TimeOf(Text(document.RootElement, "created_at")) is { } at) return at.Time < DateTimeOffset.FromUnixTimeMilliseconds(time - (2 * TimeSlack));
             }
             catch (JsonException) { }
         }
         return false;
     }
 
-    private static long? TimeOf(string? text)
-        => DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var time) ? time.ToUnixTimeMilliseconds() : null;
+    // A line of the transcript that is a step of a kind that is read here.
+    private static bool IsStep(JsonElement line, out int index)
+    {
+        index = -1;
+        return line.ValueKind == JsonValueKind.Object && line.TryGetProperty("step_index", out var at) && at.ValueKind == JsonValueKind.Number && at.TryGetInt32(out index) && index >= 0
+            && (Text(line, "type") is "USER_INPUT" or "PLANNER_RESPONSE" or "ERROR_MESSAGE" or "CHECKPOINT" || (Text(line, "source") == "MODEL" && Text(line, "type") is { Length: > 0 }));
+    }
+
+    [GeneratedRegex(@"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})\z")]
+    private static partial Regex Stamp();
+
+    // When something was written, and whether the text says the second only. Null for what is no such time.
+    private static (DateTimeOffset Time, bool Whole)? TimeOf(string? text)
+        => text is not null && Stamp().Match(text) is { Success: true } stamp
+            && DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var time) ? (time, !stamp.Groups[1].Success) : null;
 
     private static bool IsBusy(JsonElement told) => Text(told, "agent_state") is "working" or "tool_use" or "reviewing";
 
@@ -207,6 +224,7 @@ internal sealed class AntigravityConversation
     {
         if (!keep) Close(output, "changed");
         (_conversation, _trajectory, _loaded, _cut, _pending, _covered, _rewritten, _busy, _from) = (conversation, null, conversation is null, false, false, false, false, false, 0);
+        _named |= conversation is not null;
         // The transcript of the same conversation stays where it is.
         if (_transcriptOf != conversation) (_transcript, _transcriptOf) = (null, conversation);
         _steps.Clear();
@@ -247,8 +265,10 @@ internal sealed class AntigravityConversation
     {
         if (told.ValueKind != JsonValueKind.Object) return;
         var conversation = Text(told, "conversation_id") is { Length: > 0 } id ? id : null;
-        // A conversation is not left for none: the program has none only before its first prompt.
-        if (!_open || conversation is not null) Shown(conversation, output);
+        // The program has no conversation only before its first prompt: once one was known, a state without one says
+        // nothing, also when what was known is lost.
+        if (conversation is not null || !_named) Shown(conversation, output);
+        if (!_open) return;
         if (conversation is not null && conversation == _conversation && Text(told, "transcript_path") is { Length: > 0 } path && Path.IsPathFullyQualified(path) && path != _transcript)
         {
             var moved = _transcript is not null;
@@ -285,12 +305,14 @@ internal sealed class AntigravityConversation
 
     // A message of the user appeared in the conversation: the one on its way, when it is after what was there and says
     // the same. That the program starts to work, or that something else was said, says nothing of it. A record that is
-    // found late can hold the same words from before: its time tells, and without one only what was there before does. The
-    // transcript has whole seconds, and the clock is the one Enter was pressed by.
+    // found late can hold the same words from before: its time tells, and without one only what was there before does. A
+    // time that is none, or that is still to come, is not believed. The transcript has whole seconds, and the clock is the
+    // one Enter was pressed by.
     private void Said(int index, string said, string? time, AntigravityOutput output)
     {
         if (_sending is not { Enter: true, Entered: true } sent || index < _from || !ClaudeConversation.IsMessage(said, sent.Text, leavesOutFirst: true)) return;
-        if (TimeOf(time) is { } at ? at >= (at % 1000 == 0 ? sent.At / 1000 * 1000 : sent.At) && at <= _milliseconds() + TimeSlack : _from > 0) End("delivered", null, output);
+        if (time is null ? _from > 0
+            : TimeOf(time) is { } at && at.Time >= DateTimeOffset.FromUnixTimeMilliseconds(at.Whole ? sent.At / 1000 * 1000 : sent.At) && at.Time < DateTimeOffset.FromUnixTimeMilliseconds(_milliseconds() + 1)) End("delivered", null, output);
     }
 
     /// <summary>Reads lines of the transcript of the conversation the interface shows: one for each step that is done.</summary>
@@ -326,7 +348,7 @@ internal sealed class AntigravityConversation
     // One line of the transcript: a step that is done, in the short words the program writes it with.
     private void Line(JsonElement line, AntigravityOutput output, JsonArray entries)
     {
-        if (line.ValueKind != JsonValueKind.Object || !line.TryGetProperty("step_index", out var at) || at.ValueKind != JsonValueKind.Number || !at.TryGetInt32(out var index) || index < 0) return;
+        if (!IsStep(line, out var index)) return;
         if (_steps.TryGetValue(index, out var known) && known.Recorded) return;
         var type = Text(line, "type") ?? string.Empty;
         var content = Text(line, "content") ?? string.Empty;
@@ -464,13 +486,24 @@ internal sealed class AntigravityConversation
             var about = metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty("toolCall", out var called) ? called : default;
             var form = new StringBuilder();
             Canonical(interaction, form);
+            var request = Hash(form.ToString());
             Call(about, form);
-            var key = Hash($"{_conversation}|{_trajectory}|{index}|{before}|{Text(about, "id")}");
+            // An answer names the trajectory: a step of none, or of another one than its stream says, is answered in Console.
+            var elsewhere = _trajectory is not { Length: > 0 } || (metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty("sourceTrajectoryStepInfo", out var source) && Text(source, "trajectoryId") is { } stated && stated != _trajectory);
+            if (elsewhere) form.Append("|elsewhere");
+            var call = Text(about, "id") ?? string.Empty;
+            var key = Hash($"{_conversation}|{_trajectory}|{index}|{before}|{call}");
             var asks = Hash(form.ToString());
             // The same step told again asks the same thing, however it is written, and stays answered when it was.
             var same = asked is not null && asked.Key == key && asked.Form == asks;
             if (asked is not null && asked.Key != key) Over(asked, step, output);
-            _questions.Add(same ? asked! : Question(new Asked(index, id + "-" + (++_asked).ToString(System.Globalization.CultureInfo.InvariantCulture), key, asks, before, _trajectory ?? string.Empty, null, null, []), step, interaction));
+            if (same) _questions.Add(asked!);
+            else
+            {
+                var none = new Asked(index, id + "-" + (++_asked).ToString(System.Globalization.CultureInfo.InvariantCulture), key, asks, before, _trajectory ?? string.Empty, call, request, null, null, []);
+                // Without the name of its call, a question that is told again cannot be told from another one.
+                _questions.Add(elsewhere || call.Length is 0 or > 128 ? none : Question(none, step, interaction));
+            }
             _questions.Sort(static (left, right) => left.Index.CompareTo(right.Index));
         }
         else if (asked is not null) Over(asked, step, output);
@@ -543,7 +576,7 @@ internal sealed class AntigravityConversation
         if (!_answers.TryGetValue(asked.Key, out var answer) || answer.Ended) return;
         var outcome = ("uncertain", (string?)"not_confirmed");
         if (step is { } told && told.TryGetProperty("completedInteractions", out var completed) && completed.ValueKind == JsonValueKind.Array && completed.GetArrayLength() > answer.Before
-            && completed[answer.Before] is { ValueKind: JsonValueKind.Object } last && last.TryGetProperty("response", out var response) && response.ValueKind == JsonValueKind.Object)
+            && completed[answer.Before] is { ValueKind: JsonValueKind.Object } last && last.TryGetProperty("response", out var response) && response.ValueKind == JsonValueKind.Object && IsOf(answer, told, last, response))
         {
             // A field that is false is left out. What answers something else says nothing of this.
             bool? same = null;
@@ -560,6 +593,19 @@ internal sealed class AntigravityConversation
         }
         answer.Outcome = outcome;
         Conclude(answer, output);
+    }
+
+    // Whether what a step took is about the question that was answered: the same call and request, and the address of the
+    // answer. A field that is 0 is left out.
+    private static bool IsOf(Answering answer, JsonElement step, JsonElement taken, JsonElement response)
+    {
+        if (!step.TryGetProperty("metadata", out var metadata) || metadata.ValueKind != JsonValueKind.Object || !metadata.TryGetProperty("toolCall", out var call) || Text(call, "id") != answer.Call) return false;
+        if (Text(response, "trajectoryId") != answer.Trajectory) return false;
+        if (response.TryGetProperty("stepIndex", out var index) ? index.ValueKind != JsonValueKind.Number || !index.TryGetInt32(out var number) || number != answer.Index : answer.Index != 0) return false;
+        if (!taken.TryGetProperty("request", out var request) || request.ValueKind != JsonValueKind.Object) return false;
+        var form = new StringBuilder();
+        Canonical(request, form);
+        return Hash(form.ToString()) == answer.Request;
     }
 
     // Both are needed: that the server took the call of Chat, and what the step says was answered.
@@ -579,7 +625,7 @@ internal sealed class AntigravityConversation
         foreach (var field in call.EnumerateObject().OrderBy(static field => field.Name, StringComparer.Ordinal))
         {
             text.Append('|').Append(field.Name.Length).Append(':').Append(field.Name);
-            if (field.Name == "argumentsJson" && field.Value.ValueKind == JsonValueKind.String && Parsed(field.Value.GetString()!) is { } given)
+            if (field.Name == "argumentsJson" && ClaudeConversation.Written(field.Value) is { } written && Parsed(written) is { } given)
             {
                 using (given) Canonical(given.RootElement, text.Append('='));
             }
@@ -612,7 +658,7 @@ internal sealed class AntigravityConversation
                 text.Append(']');
                 break;
             case JsonValueKind.String:
-                text.Append(JsonValue.Create(value.GetString()!).ToJsonString());
+                text.Append(ClaudeConversation.Written(value) is { } written ? JsonValue.Create(written).ToJsonString() : value.GetRawText());
                 break;
             default:
                 text.Append(value.GetRawText());
@@ -629,10 +675,7 @@ internal sealed class AntigravityConversation
     // What a step asks, in words Chat can show, when one answer settles it; without them it is answered in Console.
     private static Asked Question(Asked none, JsonElement step, JsonElement interaction)
     {
-        var (id, trajectory) = (none.Id, none.Trajectory);
-        // An answer names the trajectory: a step of none, or of another one than its stream says, is answered in Console.
-        if (trajectory.Length == 0 || (step.TryGetProperty("metadata", out var about) && about.ValueKind == JsonValueKind.Object && about.TryGetProperty("sourceTrajectoryStepInfo", out var source)
-            && Text(source, "trajectoryId") is { } stated && stated != trajectory)) return none;
+        var id = none.Id;
         if (interaction.TryGetProperty("permission", out var permission) && permission.ValueKind == JsonValueKind.Object)
         {
             var resource = permission.TryGetProperty("resource", out var given) ? given : default;
@@ -762,8 +805,8 @@ internal sealed class AntigravityConversation
         output.Results.Add((answer.Command, Outcome("uncertain", reason)));
     }
 
-    /// <summary>Whether a command still answers the question that is asked: it does not once anything else is.</summary>
-    internal bool Answers(string command) => _open && !_doubted && _questions.Count > 0 && _answers.TryGetValue(_questions[0].Key, out var answer) && answer.Command == command;
+    /// <summary>Whether a command still answers the question that is asked, as the user read it: it does not once anything else is.</summary>
+    internal bool Answers(string command) => _open && !_doubted && _questions.Count > 0 && _answers.TryGetValue(_questions[0].Key, out var answer) && answer.Command == command && answer.Id == _questions[0].Id;
 
     /// <summary>What came of the call that answers a question. One the server turned down can be answered again; any other cannot.</summary>
     /// <param name="command">The command that answered it.</param>
@@ -801,7 +844,7 @@ internal sealed class AntigravityConversation
         else if (answer == "deny") interaction["permission"] = new JsonObject { ["allow"] = false, ["userDenyInstruction"] = "The user denied this in CodeAlta." };
         else { output.Results.Add((command, Refused("invalid"))); return; }
         // One answer: from here on Chat has nothing to press for it.
-        _answers[asked.Key] = new Answering(command, asked.Question is null ? answer == "allow" : null, asked.Question is null ? null : asked.Options[OptionOf(answer, asked)], asked.Question, asked.Before);
+        _answers[asked.Key] = new Answering(command, asked.Question is null ? answer == "allow" : null, asked.Question is null ? null : asked.Options[OptionOf(answer, asked)], asked);
         output.Interactions.Add((command, new JsonObject { ["cascadeId"] = _conversation, ["interaction"] = interaction }));
         State(output);
     }
@@ -910,5 +953,5 @@ internal sealed class AntigravityConversation
     private static string Clip(string text, int maximum) => text.Length <= maximum ? text : text[..maximum];
 
     private static string? Text(JsonElement item, string name)
-        => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        => item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? ClaudeConversation.Written(value) : null;
 }

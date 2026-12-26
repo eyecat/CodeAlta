@@ -491,7 +491,7 @@ public sealed class AntigravityLinkTests
         Assert.IsFalse(fixture.Agent.State().Consistent);
         Assert.AreNotEqual("delivered", (await fixture.Agent.SendAsync(fixture.Agent.State().Generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
         // Nor is one whose file was emptied.
-        foreach (var content in new[] { string.Empty, "\n", "not json\n" })
+        foreach (var content in new[] { string.Empty, "\n", "not json\n", "{\"step_index\":null}\n", "{\"step_index\":-1,\"type\":\"USER_INPUT\"}\n", "{\"step_index\":\"0\",\"type\":\"USER_INPUT\"}\n" })
         {
             File.WriteAllText(fixture.Transcript, content);
             await Task.Delay(AntigravityLink.LogPace * 4);
@@ -562,14 +562,83 @@ public sealed class AntigravityLinkTests
         Assert.AreEqual((0, string.Empty), (fixture.Answers.Count, fixture.Program.Typed));
         // The state names it again: it takes messages.
         fixture.Tell("idle", First, version);
-        if (served) fixture.Frames.Add(Fixture.Update());
-        await WaitFor(() => fixture.Agent.State() is { Consistent: true, SessionId: First });
-        if (served) return;
+        if (served) fixture.Frames.Add(Fixture.Update(Asking.Replace("WAITING", "DONE", StringComparison.Ordinal)));
+        await WaitFor(() => fixture.Agent.State() is { Consistent: true, SessionId: First, State: "idle" });
         await Task.Delay(AntigravityLink.LogPace * 3);
         var sending = fixture.Agent.SendAsync(fixture.Agent.State().Generation, "hello");
         await WaitFor(() => fixture.Program.Typed == "\u001b[200~hello\u001b[201~");
         fixture.Editor("typed hello");
         Assert.AreEqual("uncertain", (await sending.WithinAsync(TestTime.Seconds(60))).Status);
+    }
+
+    [TestMethod]
+    [DataRow(true, false)]
+    [DataRow(true, true)]
+    [DataRow(false, false)]
+    [DataRow(false, true)]
+    public async Task AProgramThatNoLongerNamesItsConversationIsNotKnownToShowAnyUntilItNamesOne(bool served, bool garbled)
+    {
+        const string second = "22222222-2222-2222-2222-222222222222";
+        await using var fixture = new Fixture();
+        var version = served ? "1.6.4" : "9.9.9";
+        // Before its first prompt it names none, for as long as it likes, and takes messages.
+        fixture.Editor();
+        if (served) fixture.Listen();
+        fixture.Tell("idle", version: version);
+        await WaitFor(() => fixture.Agent.State() is { Consistent: true, SessionId: null });
+        var generation = fixture.Agent.State().Generation;
+        await Task.Delay(AntigravityLink.LogPace * (AntigravityLink.LooksWithoutState + 3));
+        Assert.AreEqual((generation, "idle", !served), (fixture.Agent.State().Generation, fixture.Agent.State().State, fixture.Agent.State().Limited));
+        File.WriteAllText(fixture.Transcript, string.Empty);
+        fixture.Tell("idle", First, version);
+        if (served)
+        {
+            fixture.Log($"I conversation_manager.go:2297] Streaming conversation {First}");
+            fixture.Frames.Add(Fixture.Update());
+        }
+        await WaitFor(() => fixture.Agent.State() is { Consistent: true, SessionId: First });
+        if (garbled)
+        {
+            fixture.Garble("{}");
+            await WaitFor(() => fixture.Agent.State().State == "changing");
+        }
+        // The log can be read all along: it says nothing while nothing changes.
+        fixture.Tell("idle", version: version);
+        await WaitFor(() => fixture.Agent.State().State == "changing");
+        await Task.Delay(AntigravityLink.LogPace * (AntigravityLink.LooksWithoutState + 3));
+        var lost = fixture.Agent.State();
+        Assert.AreEqual(("changing", false), (lost.State, lost.Consistent));
+        Assert.AreEqual("refused", (await fixture.Agent.SendAsync(lost.Generation, "hello").WithinAsync(TestTime.Seconds(30))).Status);
+        Assert.AreEqual(string.Empty, fixture.Program.Typed);
+        fixture.Tell("idle", second, version);
+        await WaitFor(() => fixture.Agent.State() is { Consistent: true, SessionId: second, State: "idle" });
+        var sending = fixture.Agent.SendAsync(fixture.Agent.State().Generation, "hello");
+        await WaitFor(() => fixture.Program.Typed == "\u001b[200~hello\u001b[201~");
+        fixture.Editor("typed hello");
+        Assert.AreEqual("uncertain", (await sending.WithinAsync(TestTime.Seconds(60))).Status);
+    }
+
+    [TestMethod]
+    public async Task AnAnswerWhoseQuestionChangedBeforeItLeftDoesNotReachTheServer()
+    {
+        await using var fixture = new Fixture();
+        await fixture.Serve();
+        fixture.Frames.Add(Fixture.Update(Asking, running: true));
+        await WaitFor(() => fixture.Agent.State().Question is { Text: "$ ls" });
+        var (generation, question) = (fixture.Agent.State().Generation, fixture.Agent.State().Question!.Id);
+        // The same call of the same step, which now asks for something else.
+        fixture.Frames.Add(Fixture.Update(Asking.Replace("ls", "rm file", StringComparison.Ordinal), running: true));
+        await WaitFor(() => fixture.Agent.State().Question is { Text: "$ rm file" });
+        Assert.AreEqual(new AgentSendResult("refused", "not_asked"), await fixture.Agent.AnswerAsync(generation, question, "allow").WithinAsync(TestTime.Seconds(30)));
+        Assert.AreEqual(0, fixture.Answers.Count);
+        // A choice that is no text is Console's; the one that follows is read, by the same stream.
+        const string choice = "{\"type\":\"CORTEX_STEP_TYPE_ASK_QUESTION\",\"status\":\"CORTEX_STEP_STATUS_WAITING\",\"metadata\":{\"toolCall\":{\"id\":\"NAME\",\"name\":\"ask_question\",\"argumentsJson\":\"{}\"}},\"requestedInteraction\":{\"askQuestion\":{\"questions\":[{\"question\":\"Pick?\",\"options\":[{\"id\":\"1\",\"text\":\"red\"},{\"id\":\"2\",\"text\":\"LABEL\"}]}]}}}";
+        static string Choice(string name, string label) => choice.Replace("NAME", name, StringComparison.Ordinal).Replace("LABEL", label, StringComparison.Ordinal);
+        fixture.Frames.Add(Fixture.Update(Choice("k1", "\\uFFFE"), running: true));
+        await WaitFor(() => fixture.Agent.State() is { State: "asking", Question: null });
+        fixture.Frames.Add(Fixture.Update(Choice("k2", "blue"), running: true));
+        await WaitFor(() => fixture.Agent.State().Question is { Kind: "choice" });
+        Assert.AreEqual(1, fixture.Streams);
     }
 
     [TestMethod]

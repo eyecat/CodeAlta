@@ -261,15 +261,63 @@ public sealed class TerminalAgentTests
     }
 
     [TestMethod]
-    public async Task WhatIsGivenLateSaysHowLongItWaited()
+    [DataRow("a,b,c", "a,fresh b,c")]
+    [DataRow("a,c", "a,c,fresh b")]
+    [DataRow("a,b,b,c", "a,fresh b,c")]
+    public async Task ARowThatIsKeptWhileTheRecordIsReadAgainStandsWhereTheRecordHasIt(string loaded, string shown)
+    {
+        using var fixture = new Fixture();
+        await fixture.Open();
+        static string Entry(string id, string text) => "{\"id\":\"" + id + "\",\"role\":\"user\",\"text\":\"" + text + "\"}";
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[" + Entry("b", "stale b") + "]}", "{\"type\":\"lost\",\"epoch\":1}");
+        var reading = await fixture.Take("branch");
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[" + Entry("b", "fresh b") + "]}");
+        fixture.Agent.Result((string)reading["id"]!, Json("{\"status\":\"ok\",\"entries\":[" + string.Join(',', loaded.Split(',').Select(static id => Entry(id, id))) + "]}"));
+        await Until(() => fixture.Agent.State().Consistent, "The rows that were read again");
+        Assert.AreEqual(shown, string.Join(',', fixture.Agent.Read(0).Rows.Select(static row => row.Text)));
+    }
+
+    [TestMethod]
+    [DataRow(true, DisplayName = "Recorded while the record is read")]
+    [DataRow(false, DisplayName = "Only in the record")]
+    public async Task AnEntryThatIsStillShownByItsOwnRowHasOneRow(bool recorded)
+    {
+        using var fixture = new Fixture();
+        await fixture.Open();
+        const string message = "{\"id\":\"b\",\"role\":\"assistant\",\"live\":1,\"text\":\"whole\"}";
+        const string result = "{\"id\":\"t\",\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"right\",\"text\":\"done\"}";
+        // What is held of both is stale, and both are shown again as they are written.
+        fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[{\"id\":\"b\",\"role\":\"assistant\",\"text\":\"stale\"},{\"id\":\"t\",\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"wrong\",\"text\":\"stale\"}]}",
+            "{\"type\":\"lost\",\"epoch\":1}");
+        var reading = await fixture.Take("branch");
+        fixture.Emit("{\"type\":\"message_start\",\"epoch\":1,\"live\":1,\"role\":\"assistant\",\"text\":\"who\"}", "{\"type\":\"tool_start\",\"epoch\":1,\"toolCallId\":\"c1\",\"name\":\"wrong\",\"args\":\"ls\"}");
+        var seen = fixture.Agent.Read(0).State.Revision;
+        if (recorded)
+        {
+            fixture.Emit("{\"type\":\"recorded\",\"epoch\":1,\"entries\":[" + message + "," + result + "]}");
+            var (state, now) = fixture.Agent.Read(seen);
+            Assert.IsTrue(seen < state.Reset, "a row that leaves is told with the rows as a whole");
+            CollectionAssert.AreEqual(new[] { "whole", "done" }, now.Select(static row => row.Text).ToArray());
+        }
+        fixture.Agent.Result((string)reading["id"]!, Json("{\"status\":\"ok\",\"entries\":[" + message + "," + result + ",{\"id\":\"z\",\"role\":\"user\",\"text\":\"last\"}]}"));
+        await Until(() => fixture.Agent.State().Consistent, "The rows that were read again");
+        var rows = fixture.Agent.Read(0).Rows;
+        CollectionAssert.AreEqual(new[] { "whole", "done", "last" }, rows.Select(static row => row.Text).ToArray());
+        Assert.AreEqual(("right", false), (rows[1].ToolName, rows[1].Running));
+        Assert.IsFalse(rows.Any(static row => row.Provisional));
+    }
+
+    [TestMethod]
+    public async Task WhatIsGivenLateSaysWhenItWasGiven()
     {
         var clock = new SpeechTestClock();
         using var fixture = new Fixture(clock);
         await fixture.Open();
+        var started = (long)clock.GetElapsedTime(0).TotalMilliseconds;
         var sending = fixture.Agent.SendAsync(fixture.Agent.State().Generation, "hello");
         clock.Advance(TimeSpan.FromSeconds(2));
         var given = await fixture.Take("send");
-        Assert.AreEqual(2000L, (long)given["waited"]!);
+        Assert.AreEqual(started, (long)given["given"]!);
         fixture.Agent.Result((string)given["id"]!, Json("{\"status\":\"delivered\"}"));
         Assert.AreEqual("delivered", (await sending.WithinAsync(Patience)).Status);
     }
@@ -311,11 +359,14 @@ public sealed class TerminalAgentTests
             Ask(description, label);
             Assert.IsNull(fixture.Agent.State().Question, label);
         }
-        // What only colors a symbol is seen.
-        Ask("warm", "\u2764\uFE0F Red");
-        Assert.IsNotNull(fixture.Agent.State().Question);
+        // What only colors a symbol is seen; after a digit it is only inside a key.
+        foreach (var (label, offered) in new[] { ("\u2764\uFE0F Red", true), ("1\uFE0F\u20E3", true), ("#\uFE0F\u20E3", true), ("\u2194\uFE0F", true), ("\u2139\uFE0F", true), ("1\uFE0F", false), ("+\uFE0F", false), ("\uFE0F1", false), ("\u2764\uFE0F\uFE0F", false), ("Red\uFFFE", false) })
+        {
+            Ask("warm", label);
+            Assert.AreEqual(offered, fixture.Agent.State().Question is not null, label);
+        }
         // Two answers that read the same are not two answers.
-        foreach (var (one, other, offered) in new[] { ("Caf\u00e9", "Cafe\u0301", false), ("Red", "R ed", false), ("Red", "Rad", true) })
+        foreach (var (one, other, offered) in new[] { ("Caf\u00e9", "Cafe\u0301", false), ("Red", "R ed", false), ("Red", "Rad", true), ("1\uFE0F\u20E3", "2\uFE0F\u20E3", true), ("1\uFE0F\u20E3", "1\u20E3", false), ("\u2194\uFE0F", "\u2194", false) })
         {
             fixture.Emit("{\"type\":\"state\",\"epoch\":1,\"asking\":true,\"question\":{\"id\":\"q\",\"kind\":\"choice\",\"text\":\"Which?\",\"options\":[{\"id\":\"o0\",\"label\":\"" + one + "\",\"description\":\"\"},{\"id\":\"o1\",\"label\":\"" + other + "\",\"description\":\"\"}]}}");
             Assert.AreEqual(offered, fixture.Agent.State().Question is not null, one + " " + other);

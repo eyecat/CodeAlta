@@ -16,7 +16,7 @@ public sealed class CodexConversationTests
         private readonly CodexConversation _conversation;
         public long Now = 1000;
 
-        public Reader() => _conversation = new CodexConversation("host-", () => Now);
+        public Reader() => _conversation = new CodexConversation("host-", () => Now, () => Now);
 
         public CodexOutput Interface(string message) => Read(message, (element, output) => _conversation.FromInterface(element, output));
 
@@ -470,10 +470,12 @@ public sealed class CodexConversationTests
         var expired = reader.Server(Page(paged), forwarded: false);
         Assert.AreEqual((0, 0), (expired.Requests.Count, expired.Results.Count));
         // It counts from when the host asked, which can be before the relay was given it.
+        // However late it is read after it was taken: the time it was given at says it.
         foreach (var (left, pages) in new[] { (1, 1), (0, 0), (-1000, 0) })
         {
-            var delayed = reader.Command("{\"id\":\"k3\",\"type\":\"branch\",\"epoch\":1,\"count\":3,\"waited\":2000}").Requests.Single();
-            reader.Now += patience - 2000 - left;
+            var given = reader.Now - 2000;
+            var delayed = reader.Command("{\"id\":\"k3\",\"type\":\"branch\",\"epoch\":1,\"count\":3,\"given\":" + given + "}").Requests.Single();
+            reader.Now = given + patience - left;
             Assert.AreEqual(pages, reader.Server(Page(delayed), forwarded: false).Requests.Count, left + " ms are left");
         }
     }

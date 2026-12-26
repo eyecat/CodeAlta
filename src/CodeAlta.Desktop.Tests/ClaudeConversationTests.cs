@@ -81,9 +81,11 @@ public sealed class ClaudeConversationTests
         }
 
         /// <summary>A hook came, and the transcript is read before it is.</summary>
-        public ClaudeOutput Coming(string name, string session = "s1") => Read("{\"hook_event_name\":\"" + name + "\",\"session_id\":\"" + session + "\"}", (element, output) => IsHeld = _conversation.Coming(element, output));
-        public bool IsHeld { get; private set; }
-        public void Came() => _conversation.Came();
+        public ClaudeOutput Coming(string name, string session = "s1") => Read("{\"hook_event_name\":\"" + name + "\",\"session_id\":\"" + session + "\"}", (element, output) => Held = _conversation.Coming(element, output));
+        public ClaudeComing Held { get; private set; }
+        public bool IsHeld => Held != ClaudeComing.Nothing;
+        public void Came() => _conversation.Came(Held);
+        public void Came(ClaudeComing coming) => _conversation.Came(coming);
 
         public string? Transcript => _conversation.Transcript;
 
@@ -470,6 +472,132 @@ public sealed class ClaudeConversationTests
         Assert.AreEqual(0, ended.Settled.Count, "the second still stands in Console");
         reader.Answered("q2");
         Assert.AreEqual("q3", reader.Ask("q3", "Bash", "{\"command\":\"ls\"}", call: "t2").Events.Last()["question"]!["id"]!.GetValue<string>(), "a call of its own");
+    }
+
+    [TestMethod]
+    [DataRow("told again")]
+    [DataRow("late")]
+    [DataRow("rewritten")]
+    [DataRow("resumed")]
+    public void ACallThatWasAnsweredAndIsToldAgainIsOfNoOtherQuestion(string how)
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Ask("q1", "Bash", "{\"command\":\"ls\"}", call: "t1");
+        reader.Looked(editor: false);
+        reader.Answer("q1", "allow");
+        reader.Given("q1");
+        reader.Looked(editor: true, ClaudeConversation.LooksAfterAnswer);
+        var epoch = 1;
+        if (how == "late")
+        {
+            reader.Now += TypedMessage.Patience + 1;
+            reader.Tick();
+        }
+        else if (how == "rewritten")
+        {
+            reader.Do(static (conversation, output) => conversation.Rewritten(output));
+            epoch = 2;
+        }
+        else if (how == "resumed")
+        {
+            reader.Hook("SessionEnd", "\"reason\":\"resume\"");
+            reader.Hook("SessionStart", "\"source\":\"resume\"");
+            epoch = 2;
+        }
+        // The same is asked before its own call is told, and the hook of the first call comes once more.
+        reader.Hook("PermissionRequest", Permission("ls"), question: "q2");
+        Assert.IsNull(reader.Hook("PreToolUse", Call("t1", "ls")).Events.LastOrDefault(static item => item["type"]!.GetValue<string>() == "state")?["question"]);
+        Assert.AreEqual(("not_asked", 0), (Reason(reader.Answer("q2", "allow", id: "a2", epoch: epoch)), reader.Answer("q2", "allow", id: "a2", epoch: epoch).Decisions.Count));
+        // Its result ends the first question, and the second still stands in Console.
+        var ended = reader.Hook("PostToolUse", Call("t1", "ls"));
+        Assert.AreEqual(how == "told again" ? 1 : 0, ended.Results.Count(static result => result.Command == "a1"));
+        Assert.AreEqual(0, ended.Settled.Count);
+        // Its own call makes it one Chat can answer.
+        Assert.AreEqual("q2", reader.Hook("PreToolUse", Call("t2", "ls")).Events.Last()["question"]!["id"]!.GetValue<string>());
+        Assert.AreEqual(1, reader.Answer("q2", "allow", id: "a3", epoch: epoch).Decisions.Count);
+        reader.Given("q2");
+        Assert.AreEqual("a3", reader.Hook("PostToolUse", Call("t2", "ls")).Results.Single().Command);
+    }
+
+    [TestMethod]
+    public void AQuestionOfASubAgentIsConsolesAlsoWhenItsCallIsToldLater()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        const string sub = "\"agent_id\":\"sub-1\",";
+        reader.Hook("PermissionRequest", sub + Permission("ls"), question: "q1");
+        Assert.IsNull(reader.Hook("PreToolUse", sub + Call("t1", "ls")).Events.LastOrDefault()?["question"]);
+        Assert.AreEqual("not_asked", Reason(reader.Answer("q1", "allow")));
+    }
+
+    [TestMethod]
+    public void AfterAsManyAnswersAsAreRememberedQuestionsAreConsoles()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        for (var number = 0; number <= ClaudeConversation.MaximumAnswers; number++)
+        {
+            var offered = reader.Ask("q" + number, "Bash", "{\"command\":\"ls\"}", call: "t" + number).Events.Last()["question"] is not null;
+            var given = reader.Answer("q" + number, "allow", id: "a" + number);
+            Assert.AreEqual((number < ClaudeConversation.MaximumAnswers, offered ? 1 : 0), (offered, given.Decisions.Count), "question " + number);
+            reader.Given("q" + number);
+            reader.Hook("PostToolUse", Call("t" + number, "ls"));
+        }
+    }
+
+    [TestMethod]
+    public void NothingIsAnsweredWhileTheSessionConsoleShowsMayChange()
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Ask("q1", "Bash", "{\"command\":\"ls\"}");
+        reader.Coming("SessionStart", "s2");
+        var refused = reader.Answer("q1", "allow");
+        Assert.AreEqual((0, "changing"), (refused.Decisions.Count, Reason(refused)));
+        reader.Came();
+        // Another question of the same session changes nothing of this one.
+        reader.Coming("PermissionRequest");
+        Assert.AreEqual(1, reader.Answer("q1", "allow", id: "a2").Decisions.Count);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void WhatASessionThatMayBeBackAsksHoldsMessagesUntilItIsRead(bool startWaits)
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        reader.Hook("SessionStart", "\"source\":\"clear\"", session: "s2");
+        // The first one is said to be back, and asks before that is known to be so.
+        reader.Coming("SessionStart");
+        var start = reader.Held;
+        if (!startWaits) { reader.Came(start); reader.Hook("SessionStart", "\"source\":\"resume\""); }
+        reader.Coming("PermissionRequest");
+        var asks = reader.Held;
+        Assert.AreEqual(ClaudeComing.Session, asks);
+        if (startWaits) { reader.Came(start); reader.Hook("SessionStart", "\"source\":\"resume\""); }
+        reader.Hook("SessionEnd", "\"reason\":\"resume\"", session: "s2");
+        Assert.AreEqual("/t/s1.jsonl", reader.Transcript);
+        Assert.AreEqual("changing", Reason(reader.Send("Hello", epoch: 3)));
+        reader.Came(asks);
+        reader.Hook("PermissionRequest", Permission("ls"), question: "q1");
+        Assert.AreEqual("asking", Reason(reader.Send("Hello", id: "c2", epoch: 3)));
+    }
+
+    [TestMethod]
+    [DataRow("\\uFFFE")]
+    [DataRow("\\ud800")]
+    public void AChoiceThatIsNoTextIsLeftToConsoleAndTheNextQuestionIsRead(string label)
+    {
+        var reader = new Reader();
+        reader.Hook("SessionStart");
+        static string Choice(string other) => "{\"questions\":[{\"question\":\"Which?\",\"header\":\"Color\",\"options\":[{\"label\":\"red\"},{\"label\":\"" + other + "\"}]}]}";
+        var asked = reader.Ask("q1", "AskUserQuestion", Choice(label)).Events.Last();
+        Assert.IsTrue(asked["asking"]!.GetValue<bool>());
+        Assert.AreEqual("asking", Reason(reader.Send("Hello")));
+        reader.Answered("q1");
+        Assert.IsNotNull(reader.Ask("q2", "AskUserQuestion", Choice("blue")).Events.Last()["question"]);
     }
 
     [TestMethod]

@@ -56,7 +56,8 @@ internal sealed class CodexRelay : ITerminalAgentRelay
     private CodexRelay(ChildProcess server, HttpListener listener, string url, string launch, string token, int maximumMessageBytes)
     {
         (_server, _listener, Url, _token, _maximumMessageBytes) = (server, listener, url, token, maximumMessageBytes);
-        _conversation = new CodexConversation("codealta-" + launch[..Math.Min(8, launch.Length)] + "-", static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        _conversation = new CodexConversation("codealta-" + launch[..Math.Min(8, launch.Length)] + "-", static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            static () => (long)TimeProvider.System.GetElapsedTime(0).TotalMilliseconds);
         _ = Task.Run(AcceptAsync);
         _ = Task.Run(PumpServerAsync);
         _ = Task.Run(WriteServerAsync);

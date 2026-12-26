@@ -581,14 +581,34 @@ internal sealed class TerminalAgent
         var role = Text(entry, "role");
         var row = _rows.FirstOrDefault(known => known.EntryId == id);
         // Told again while the record is read again: what was held of it is from before, and this is not.
-        if (row is not null && (!append || row.SinceLoad || _loadingGeneration != _generation)) return null;
-        if (entry.TryGetProperty("live", out var liveValue) && liveValue.ValueKind == JsonValueKind.Number && liveValue.TryGetInt64(out var live)) row ??= _rows.FirstOrDefault(candidate => candidate.Live == live);
+        if (row is not null && append && (row.SinceLoad || _loadingGeneration != _generation)) return null;
+        var call = role == "toolResult" ? Text(entry, "toolCallId") : null;
+        // The row that showed it while it was written, when it is not the recorded one.
+        AgentRow? shown = null;
+        if (entry.TryGetProperty("live", out var liveValue) && liveValue.ValueKind == JsonValueKind.Number && liveValue.TryGetInt64(out var live)) shown = _rows.FirstOrDefault(candidate => candidate != row && candidate.Live == live);
+        if (call is not null) shown ??= _rows.FirstOrDefault(candidate => candidate != row && candidate.ToolCallId == call && candidate.EntryId is null);
+        if (row is not null && !append)
+        {
+            // Recorded since this reading began: it is newer than what was read, which only says where it goes.
+            if (shown is not null) _rows.Remove(shown);
+            Place(row);
+            return row;
+        }
+        if (row is not null && shown is not null)
+        {
+            // One entry has one row: the one the user sees being written, where the entry was recorded.
+            _rows.Remove(shown);
+            _rows[_rows.IndexOf(row)] = shown;
+            _inserted = true;
+        }
+        row = shown ?? row;
+        if (row is not null && !append) Place(row);
         if (role == "toolResult")
         {
-            var call = Text(entry, "toolCallId");
-            row ??= _rows.FirstOrDefault(candidate => candidate.ToolCallId == call && candidate.EntryId is null);
             added = row is null;
-            row ??= Insert(new AgentRow { Key = "e:" + id, Role = "tool", ToolCallId = call, ToolName = Text(entry, "toolName") }, append);
+            row ??= Insert(new AgentRow { Key = "e:" + id, Role = "tool" }, append);
+            row.ToolCallId = call;
+            if (Text(entry, "toolName") is { Length: > 0 } tool) row.ToolName = tool;
             row.IsError = Flag(entry, "isError");
             row.Running = false;
         }
@@ -605,6 +625,15 @@ internal sealed class TerminalAgent
         row.Truncated = Flag(entry, "truncated") || row.Text.Length >= MaximumRowText;
         Touch(row, revision, row.SameUntil);
         return row;
+    }
+
+    // Puts a row that is held where the record that is read has it.
+    private void Place(AgentRow row)
+    {
+        // An entry the record holds twice stays where it was first.
+        if (_rows.IndexOf(row) < _olderAt) return;
+        _rows.Remove(row);
+        _rows.Insert(_olderAt++, row);
     }
 
     private AgentRow Insert(AgentRow row, bool append)
@@ -734,8 +763,8 @@ internal sealed class TerminalAgent
         foreach (var pending in _queue)
         {
             pending.Sent = true;
-            // What answers it knows from this how long it is still waited for.
-            pending.Command["waited"] = (long)_time.GetElapsedTime(pending.At).TotalMilliseconds;
+            // What answers it in this process knows from this how long it is still waited for, however late it reads it.
+            pending.Command["given"] = (long)_time.GetElapsedTime(0, pending.At).TotalMilliseconds;
             commands.Add(pending.Command.DeepClone());
         }
         _queue.Clear();
@@ -947,15 +976,21 @@ internal sealed class TerminalAgent
     /// <summary>Whether a text holds something that draws nothing. What only gives a symbol its colors is drawn with it.</summary>
     internal static bool HasHidden(string text)
     {
-        var symbol = false;
-        foreach (var rune in text.EnumerateRunes())
+        var runes = text.EnumerateRunes().ToArray();
+        for (var index = 0; index < runes.Length; index++)
         {
-            var kind = Rune.GetUnicodeCategory(rune);
-            if (rune.Value is 0xFE0E or 0xFE0F ? !symbol : IsIgnored(rune) || (rune.IsBmp && Hidden((char)rune.Value))) return true;
-            symbol = kind == System.Globalization.UnicodeCategory.OtherSymbol;
+            var rune = runes[index];
+            if (rune.Value is 0xFE0E or 0xFE0F ? index == 0 || !IsColored(runes[index - 1], index + 1 < runes.Length ? runes[index + 1].Value : 0) : IsIgnored(rune) || (rune.IsBmp && Hidden((char)rune.Value))) return true;
         }
         return false;
     }
+
+    // Whether a letter is one Unicode gives a colored form: a symbol, some signs, and a digit inside a key.
+    private static bool IsColored(Rune rune, int next)
+        => Rune.GetUnicodeCategory(rune) == System.Globalization.UnicodeCategory.OtherSymbol
+            || (Rune.GetUnicodeCategory(rune) == System.Globalization.UnicodeCategory.MathSymbol && rune.Value is >= 0x2190 and <= 0x2BFF)
+            || rune.Value is 0x203C or 0x2049 or 0x2139 or 0x3030
+            || (next == 0x20E3 && rune.Value is '#' or '*' or (>= '0' and <= '9'));
 
     /// <summary>Whether two texts cannot be told apart by who reads them: the same letters, but for their blanks and what draws nothing.</summary>
     internal static bool LooksSame(string left, string right) => Drawn(left) == Drawn(right);
@@ -963,10 +998,12 @@ internal sealed class TerminalAgent
     private static string Drawn(string text)
         => string.Concat(text.EnumerateRunes().Where(static rune => !Rune.IsWhiteSpace(rune) && !IsIgnored(rune) && !(rune.IsBmp && Hidden((char)rune.Value)))).Normalize();
 
-    // What Unicode says to draw nothing for, beside what Hidden names.
+    // What Unicode says to draw nothing for, beside what Hidden names, and what it says is no letter: a text with one
+    // of those cannot be brought to one form.
     private static bool IsIgnored(Rune rune)
         => Rune.GetUnicodeCategory(rune) == System.Globalization.UnicodeCategory.Format
-            || rune.Value is (>= 0xFE00 and <= 0xFE0F) or (>= 0x180B and <= 0x180F) or 0x17B4 or 0x17B5 or 0x2065 or (>= 0xFFF0 and <= 0xFFF8) or (>= 0xE0000 and <= 0xE0FFF);
+            || rune.Value is (>= 0xFE00 and <= 0xFE0F) or (>= 0x180B and <= 0x180F) or 0x17B4 or 0x17B5 or 0x2065 or (>= 0xFFF0 and <= 0xFFF8) or (>= 0xE0000 and <= 0xE0FFF)
+            || (rune.Value & 0xFFFE) == 0xFFFE || rune.Value is >= 0xFDD0 and <= 0xFDEF;
 
     private static string? ModelOf(JsonElement item)
         => item.TryGetProperty("model", out var model) && model.ValueKind == JsonValueKind.Object ? Text(model, "id") : null;
