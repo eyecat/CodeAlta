@@ -50,11 +50,37 @@ test("what came of an answer outlives its question, and every answer of a choice
       await page.evaluate(`fixture.finish("uncertain", "not_reported")`);
       await page.until(`${alert}?.textContent.includes("has not said yet whose answer it took")`);
       await page.evaluate(`fixture.finish("answered", null)`);
-      assert.equal(await page.evaluate(`${alert}.textContent.startsWith("q5")`), true, "it names the question it is about");
+      assert.equal(await page.evaluate(`${alert}.textContent.startsWith("q5: $ q5Your answer: Deny")`), true, "it says what was asked and answered");
       assert.equal(await page.evaluate(`[...${alert}.querySelectorAll("button")].every(item => item.scrollWidth <= item.clientWidth + 1 && item.getBoundingClientRect().right <= ${alert}.getBoundingClientRect().right + 1)`), true, "its buttons are whole beside a long text");
       await shot("agent-answer-not-reported");
       await page.evaluate(`[...${alert}.querySelectorAll("button")].at(-1).click()`);
       await page.until(`${alert} === null`);
+    });
+
+    await t.test("many answers that are not certain in a low panel", async () => {
+      await page.evaluate(`document.querySelector("main").style.height = "200px"`);
+      for (let index = 0; index < 12; index++) {
+        await ask(permission(`m${index}`, `$ rm -r ${index}`));
+        await page.until(`${card}?.textContent.includes("$ rm -r ${index}") && !${button("Allow")}.disabled`);
+        await page.evaluate(`${button("Allow")}.click()`);
+        await page.evaluate(`fixture.finish("uncertain", "not_confirmed")`);
+      }
+      await ask(null);
+      const alerts = `[...document.querySelectorAll(".agent-chat-composer [role=alert]")]`;
+      await page.until(`${card} === null && ${alerts}.length === 12`);
+      const reached = await page.value<string[]>(`${alerts}.map(item => item.querySelectorAll("button")[1]).filter(item => {
+        item.scrollIntoView({ block: "nearest" });
+        const box = item.getBoundingClientRect(), pane = document.querySelector("main").getBoundingClientRect();
+        return box.top >= pane.top && box.bottom <= pane.bottom && item.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+      }).map(item => item.parentElement.querySelector("strong").textContent)`);
+      assert.deepEqual(reached, Array.from({ length: 12 }, (_, index) => `Bash: $ rm -r ${index}`), "each can be scrolled to and dismissed");
+      assert.equal(await page.evaluate(`(() => { const box = document.querySelector(".agent-chat-composer textarea").getBoundingClientRect(), pane = document.querySelector("main").getBoundingClientRect(); return box.height > 20 && box.top >= pane.top && box.bottom <= pane.bottom; })()`), true, "the input stays in the panel");
+      await shot("agent-answers-many");
+      for (let index = 12; index > 0; index--) {
+        await page.evaluate(`${alerts}[0].querySelectorAll("button")[1].click()`);
+        await page.until(`${alerts}.length === ${index - 1}`);
+      }
+      await page.evaluate(`document.querySelector("main").style.height = "720px"`);
     });
 
     await t.test("eight long answers in a narrow pane", async () => {

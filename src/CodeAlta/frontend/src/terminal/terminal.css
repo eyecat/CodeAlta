@@ -104,6 +104,11 @@
 /* In a panel too low for a question, all of it is reached by scrolling. The list of commands opens out of it at any other time. */
 .agent-chat-composer > * { flex: none; }
 .agent-chat-composer:has(> .agent-chat-question) { overflow-y: auto; }
+/* What came of answers takes the room there is, and is scrolled: the input stays in reach whatever its number. */
+.agent-chat-composer:has(> .agent-chat-doubts) { min-height: 0; }
+.agent-chat-composer > .agent-chat-doubts { flex: 0 1 auto; display: flex; flex-direction: column; gap: 6px; min-height: 36px; max-height: 160px; overflow-y: auto; }
+.agent-chat-doubts > .agent-chat-status { flex: none; }
+.agent-chat-chosen { display: block; }
 .agent-chat-status { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); font-size: 12px; }
 .agent-chat-status > span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .agent-chat-status > button { flex: none; }

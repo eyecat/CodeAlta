@@ -188,7 +188,7 @@ test("an answer is for the question that was shown, whatever the agent asks by t
   // Another question, and another conversation, replaced the one the user read.
   await tell("t1", { reset: true, state: { ...asks("q8", "rm -r ."), generation: 3 }, rows: [] });
   await chats.answer("t1", shown, "allow");
-  assert.equal(chats.answered("t1")[0].status, "answered");
+  assert.deepEqual([chats.answered("t1"), chats.isAnswered("t1", "launch-1", "q7")], [[], true], "what was taken leaves nothing to tell");
   await chats.answer("t1", shown, "deny");
   assert.deepEqual(answered, ["launch-1:2:q7:allow"], "a question is answered once");
   release();
@@ -199,22 +199,22 @@ test("what came of each answer is known after its question is gone, whatever is 
   const release = chats.observe("t1");
   await settle();
   const asks = (id: string) => state(2, { state: "asking", question: { id, kind: "permission", title: id === "q1" ? "Bash" : "Write", text: "$ ls", options: [] } });
-  const known = () => chats.answered("t1").map(given => [given.question, given.about, given.status, given.reason, given.read]);
+  const known = () => chats.answered("t1").map(given => [given.question, given.title, given.asked, given.chosen, given.status, given.reason]);
   await tell("t1", { reset: true, state: asks("q1"), rows: [] });
   const finish: ((reply: { status: string; reason: string | null } | null) => void)[] = [];
   replies(() => new Promise((resolve, reject) => { finish.push(reply => reply ? resolve(reply) : reject(new Error("connection lost"))); }));
   const first = chats.answer("t1", asks("q1"), "allow");
-  assert.deepEqual(known(), [["q1", "Bash", "sending", null, false]]);
+  assert.deepEqual(known(), [["q1", "Bash", "$ ls", "allow", "sending", null]]);
   // Another question takes its place and is answered before the host says anything of the first.
   await tell("t1", { reset: false, state: asks("q2"), rows: [] });
   const second = chats.answer("t1", asks("q2"), "deny");
   finish[0](null);
   finish[1]({ status: "answered", reason: null });
   await Promise.all([first, second]);
-  assert.deepEqual(known(), [["q1", "Bash", "uncertain", null, false], ["q2", "Write", "answered", null, false]], "an answer without a reply may have been given");
+  assert.deepEqual(known(), [["q1", "Bash", "$ ls", "allow", "uncertain", null]], "an answer without a reply may have been given");
   // The user has read it, and the question is there again: it is still answered once.
   chats.readAnswer("t1", "q1");
-  assert.deepEqual(known()[0], ["q1", "Bash", "uncertain", null, true]);
+  assert.deepEqual([known(), chats.isAnswered("t1", "launch-1", "q1")], [[], true]);
   await chats.answer("t1", asks("q1"), "allow");
   assert.deepEqual(answered, ["launch-1:2:q1:allow", "launch-1:2:q2:deny"]);
   // One the host turned down can be given again, and is then one answer.
@@ -222,11 +222,35 @@ test("what came of each answer is known after its question is gone, whatever is 
     const given = chats.answer("t1", asks("q3"), "allow");
     finish.at(-1)!({ status, reason: null });
     await given;
-    assert.deepEqual(known().slice(2), [["q3", "Write", status, null, false]]);
+    assert.deepEqual(known(), status === "refused" ? [["q3", "Write", "$ ls", "allow", status, null]] : []);
+    assert.equal(chats.isAnswered("t1", "launch-1", "q3"), status === "answered");
   }
   // Another start of the program knows nothing of it.
+  const left = chats.answer("t1", asks("q4"), "deny");
+  finish.at(-1)!(null);
+  await left;
+  assert.equal(known().length, 1);
   await tell("t1", { reset: true, state: state(1, { launch: "launch-2" }), rows: [] });
-  assert.deepEqual(known(), []);
+  assert.deepEqual([known(), chats.isAnswered("t1", "launch-2", "q1")], [[], false]);
+  release();
+});
+
+test("an answer that is not certain says what was asked and what was chosen", async () => {
+  const { chats, answered, tell, replies } = host();
+  const release = chats.observe("t1");
+  await settle();
+  const asks = (id: string, more: object) => state(2, { state: "asking", question: { id, kind: "permission", title: "Bash", text: "", options: [], ...more } });
+  await tell("t1", { reset: true, state: asks("q0", {}), rows: [] });
+  // Answers that were taken leave nothing behind, however many there are, and none is given twice.
+  for (let index = 0; index < 500; index++) await chats.answer("t1", asks(`q${index}`, { text: "$ ls" }), "allow");
+  assert.equal(chats.answered("t1").length, 0);
+  await chats.answer("t1", asks("q0", { text: "$ ls" }), "allow");
+  assert.equal(answered.length, 500);
+  replies(async () => ({ status: "uncertain", reason: "not_confirmed" }));
+  await chats.answer("t1", asks("a", { text: "$ rm -r a" }), "allow");
+  await chats.answer("t1", asks("b", { text: "$ rm -r b" }), "deny");
+  await chats.answer("t1", asks("c", { kind: "choice", title: "Color", text: "x".repeat(300), options: [{ id: "o0", label: "Red", description: "" }, { id: "o1", label: "Blue", description: "" }] }), "o1");
+  assert.deepEqual(chats.answered("t1").map(given => [given.title, given.asked, given.chosen]), [["Bash", "$ rm -r a", "allow"], ["Bash", "$ rm -r b", "deny"], ["Color", "x".repeat(200), "Blue"]]);
   release();
 });
 

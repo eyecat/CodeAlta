@@ -101,13 +101,12 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
   // when the host says the agent no longer asks it, which can be before the host says what came of the answer.
   const answered = useSyncExternalStore(chats.subscribe, () => chats.answered(id));
   const question = state?.state === "asking" ? state.question ?? null : null;
-  const outcome = answered.find(answer => answer.question === question?.id)?.status;
-  const answering = outcome !== undefined && outcome !== "refused";
+  const answering = !!state && !!question && chats.isAnswered(id, state.launch, question.id);
   const doubtOf = (given: AgentAnswer) => given.reason === "not_reported" ? t("Console no longer asks, but {agent} has not said yet whose answer it took. See Console.", { agent: name })
     : given.status !== "refused" ? t("It is not known whether the answer arrived. See Console.")
     : given.reason === "answered_in_console" ? t("The question was answered in Console, not with the answer given here.")
     : t("The answer was not given.");
-  const doubts = answered.filter(given => !given.read && given.status !== "sending" && given.status !== "answered");
+  const doubts = answered.filter(given => given.status !== "sending");
   function answer(value: string) {
     if (state && question && !answering) void chats.answer(id, state, value);
   }
@@ -125,6 +124,8 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
   const noticeText = !notice ? null : notice.status === "queued" ? state?.state === "working" ? t("Sent. The agent takes it after what it does now.") : null
     : notice.status === "delivered" ? null
     : notice.status === "console" && notice.reason === "not_whole" ? t("Not sent: {agent} does not show the whole message in Console. It is in the editor there: check it and press Enter.", agent)
+    // Only the list of commands was seen there: what the editor under it holds was not.
+    : notice.reason === "menu" ? t("The message was typed in Console and may still be there, not sent.")
     : notice.status === "console" ? t("That command runs in Console. It is in the editor of {agent}, not sent.", agent)
     : notice.reason === "pasted_not_submitted" ? t("The message was typed in Console and may still be there, not sent.")
     : notice.status === "uncertain" ? t("It is not known whether the message arrived.")
@@ -162,11 +163,15 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
         </div>
       </div>}
       {/* Said beside the card, not in it: the card leaves with its question, and another one can take its place. */}
-      {doubts.map(given => <div key={given.question} className="agent-chat-status" data-kind="warning" role="alert">
-        <span>{given.question !== question?.id ? <strong className="agent-chat-about">{given.about}</strong> : null}{doubtOf(given)}</span>
+      {doubts.length > 0 && <div className="agent-chat-doubts">{doubts.map(given => <div key={given.question} className="agent-chat-status" data-kind="warning" role="alert">
+        <span>
+          <strong className="agent-chat-about">{[given.title, given.asked].filter(Boolean).join(": ")}</strong>
+          <span className="agent-chat-chosen">{t("Your answer: {answer}", { answer: given.chosen === "allow" ? t("Allow") : given.chosen === "deny" ? t("Deny") : given.chosen })}</span>
+          {doubtOf(given)}
+        </span>
         <Button size="small" variant="minimal" onClick={onConsole}>{t("Console")}</Button>
         <Button size="small" variant="minimal" onClick={() => chats.readAnswer(id, given.question)}>{t("Dismiss")}</Button>
-      </div>)}
+      </div>)}</div>}
       {state?.state === "working" && <div className="agent-chat-status" role="status"><ActivitySpinner size={12} /><span>{t("Working")}</span></div>}
       {draft.text && !current && !draft.sending && <div className="agent-chat-status" data-kind="warning" role="alert">
         <span>{notice?.status === "uncertain" ? t("Send it again only if Console shows it did not arrive.") : t("This draft was written for another conversation.")}</span>
