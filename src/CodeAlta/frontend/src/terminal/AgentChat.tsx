@@ -148,7 +148,7 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
         <Button size="small" variant="minimal" onClick={onConsole}>{t("Console")}</Button>
       </div>}
       {/* Another question is another card: a click that began on the one before does not land on it. */}
-      {question && <div key={question.id} className="agent-chat-question" role="group" aria-label={question.title || t("Question")}>
+      {question && <div key={`${state?.launch}:${question.id}`} className="agent-chat-question" role="group" aria-label={question.title || t("Question")}>
         {question.title && <strong>{question.title}</strong>}
         {question.text && <pre tabIndex={0}>{question.text}</pre>}
         <div className="agent-chat-answers" data-kind={question.kind}>
@@ -163,14 +163,15 @@ export function AgentChat({ chats, id, name, active, onConsole }: {
         </div>
       </div>}
       {/* Said beside the card, not in it: the card leaves with its question, and another one can take its place. */}
-      {doubts.length > 0 && <div className="agent-chat-doubts">{doubts.map(given => <div key={given.question} className="agent-chat-status" data-kind="warning" role="alert">
+      {doubts.length > 0 && <div className="agent-chat-doubts">{doubts.map(given => <div key={`${given.launch}:${given.question}`} className="agent-chat-status" data-kind="warning" role="alert">
         <span>
-          <strong className="agent-chat-about">{[given.title, given.asked].filter(Boolean).join(": ")}</strong>
-          <span className="agent-chat-chosen">{t("Your answer: {answer}", { answer: given.chosen === "allow" ? t("Allow") : given.chosen === "deny" ? t("Deny") : given.chosen })}</span>
+          {/* Two requests can start alike: all of what was asked is there once it is opened. */}
+          <details className="agent-chat-about"><summary><strong>{[given.title, given.asked].filter(Boolean).join(": ")}</strong></summary></details>
+          <span className="agent-chat-chosen">{t("Your answer: {answer}", { answer: given.kind === "choice" ? given.chosen : given.chosen === "allow" ? t("Allow") : t("Deny") })}</span>
           {doubtOf(given)}
         </span>
         <Button size="small" variant="minimal" onClick={onConsole}>{t("Console")}</Button>
-        <Button size="small" variant="minimal" onClick={() => chats.readAnswer(id, given.question)}>{t("Dismiss")}</Button>
+        <Button size="small" variant="minimal" onClick={() => chats.readAnswer(id, given.launch, given.question)}>{t("Dismiss")}</Button>
       </div>)}</div>}
       {state?.state === "working" && <div className="agent-chat-status" role="status"><ActivitySpinner size={12} /><span>{t("Working")}</span></div>}
       {draft.text && !current && !draft.sending && <div className="agent-chat-status" data-kind="warning" role="alert">

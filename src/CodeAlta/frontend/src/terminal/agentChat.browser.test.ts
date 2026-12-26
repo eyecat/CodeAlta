@@ -76,11 +76,50 @@ test("what came of an answer outlives its question, and every answer of a choice
       assert.deepEqual(reached, Array.from({ length: 12 }, (_, index) => `Bash: $ rm -r ${index}`), "each can be scrolled to and dismissed");
       assert.equal(await page.evaluate(`(() => { const box = document.querySelector(".agent-chat-composer textarea").getBoundingClientRect(), pane = document.querySelector("main").getBoundingClientRect(); return box.height > 20 && box.top >= pane.top && box.bottom <= pane.bottom; })()`), true, "the input stays in the panel");
       await shot("agent-answers-many");
+      // A draft of many lines takes its share of the room: what sends it is reached too.
+      await page.evaluate(`(() => { const input = document.querySelector(".agent-chat-composer textarea"); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, Array.from({ length: 8 }, (_, index) => "line " + index).join("\\n")); input.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await page.until(`document.querySelector(".agent-chat-composer textarea").rows === 8`);
+      const within = (selector: string) => page.evaluate(`(() => { const item = ${selector}; item.scrollIntoView({ block: "nearest" });
+        const box = item.getBoundingClientRect(), pane = document.querySelector("main").getBoundingClientRect();
+        return box.top >= pane.top && box.bottom <= pane.bottom && item.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)); })()`);
+      assert.equal(await within(`document.querySelector(".agent-chat-send")`), true, "Send is in the panel");
+      await shot("agent-answers-many-draft");
+      assert.equal(await within(`${alerts}[11].querySelectorAll("button")[1]`), true, "and the last answer can still be dismissed");
+      await page.evaluate(`(() => { const input = document.querySelector(".agent-chat-composer textarea"); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, ""); input.dispatchEvent(new Event("input", { bubbles: true })); })()`);
       for (let index = 12; index > 0; index--) {
         await page.evaluate(`${alerts}[0].querySelectorAll("button")[1].click()`);
         await page.until(`${alerts}.length === ${index - 1}`);
       }
       await page.evaluate(`document.querySelector("main").style.height = "720px"`);
+    });
+
+    await t.test("two requests that start alike, and a choice named as an answer to a request", async () => {
+      const shared = "$ " + "same ".repeat(60);
+      for (const [id, end] of [["p1", "first end"], ["p2", "second end"]]) {
+        await ask(permission(id, shared + end));
+        await page.until(`${card}?.textContent.includes("${end}")`);
+        await page.evaluate(`${button("Allow")}.click()`);
+        await page.evaluate(`fixture.finish("uncertain", "not_confirmed")`);
+      }
+      await ask({ id: "p3", kind: "choice", title: "", text: "Which?", options: [{ id: "o0", label: "allow", description: "" }, { id: "o1", label: "other", description: "" }] });
+      await page.until(`${card}?.textContent.includes("Which?")`);
+      await page.evaluate(`${button("allow")}.click()`);
+      await page.evaluate(`fixture.finish("uncertain", "not_confirmed")`);
+      await ask(null);
+      const alerts = `[...document.querySelectorAll(".agent-chat-composer [role=alert]")]`;
+      await page.until(`${card} === null && ${alerts}.length === 3`);
+      const whole = `${alerts}.slice(0, 2).map(item => { const text = item.querySelector("summary"); return text.scrollHeight <= text.clientHeight + 1; })`;
+      assert.deepEqual(await page.value(whole), [false, false]);
+      await shot("agent-answers-alike");
+      await page.evaluate(`${alerts}.slice(0, 2).forEach(item => item.querySelector("summary").click())`);
+      await page.until(`${whole}.every(Boolean)`);
+      await page.evaluate(`document.querySelector(".agent-chat-doubts").scrollTop = 60`);
+      await shot("agent-answers-alike-open");
+      assert.deepEqual(await page.value(`${alerts}.map(item => item.querySelector(".agent-chat-chosen").textContent)`), ["Your answer: Allow", "Your answer: Allow", "Your answer: allow"]);
+      for (let left = 2; left >= 0; left--) {
+        await page.evaluate(`${alerts}[0].querySelectorAll("button")[1].click()`);
+        await page.until(`${alerts}.length === ${left}`);
+      }
     });
 
     await t.test("eight long answers in a narrow pane", async () => {

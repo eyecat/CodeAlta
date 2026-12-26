@@ -13,15 +13,15 @@ export type AgentNotice = Readonly<{ status: string; reason: string | null }>;
  * What came of an answer the user gave to a question of an agent, until the user has read it: it is known for longer than
  * the question is shown. It says what was asked and what was chosen, since many questions have the same title.
  */
-export type AgentAnswer = Readonly<{ launch: string; question: string; title: string; asked: string; chosen: string; status: string; reason: string | null }>;
+export type AgentAnswer = Readonly<{ launch: string; question: string; kind: string; title: string; asked: string; chosen: string; status: string; reason: string | null }>;
 export type AgentConversation = Readonly<{ state: TerminalAgentStateItem | null; rows: readonly AgentRowView[] }>;
 export type AgentKind = Readonly<{ agent: string; name: string }>;
 export type AgentCommandItem = Readonly<{ insert: string; label: string; description: string }>;
 
 const emptyConversation: AgentConversation = { state: null, rows: [] };
 const noAnswers: readonly AgentAnswer[] = [];
-/** The most characters of what was asked that are kept to say what an answer was about. */
-const maximumAsked = 200;
+/** The most answered questions that are remembered for one agent. The host answers none twice, whatever is forgotten here. */
+export const maximumGiven = 256;
 const emptyDraft: AgentDraft = { text: "", target: null, sending: false, notice: null };
 /** How long the page waits before it listens again to a conversation the host stopped telling. */
 export const agentReconnectMilliseconds = 1500;
@@ -65,12 +65,21 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
   const conversations = new Map<string, AgentConversation>();
   const drafts = new Map<string, AgentDraft>();
   const answers = new Map<string, readonly AgentAnswer[]>();
-  // The questions that were answered in one start of the agent, and not said to be refused: none is answered twice.
-  const given = new Map<string, { launch: string; questions: Set<string> }>();
+  // The questions that were answered in one start of the agent, and not said to be refused: none is answered twice. Each
+  // with whether the host said what came of it.
+  const given = new Map<string, { launch: string; questions: Map<string, boolean> }>();
   const views = new Map<string, "console" | "chat">();
   const watches = new Map<string, { users: number; abort: AbortController; timer: unknown }>();
   const listeners = new Set<() => void>();
   const isAnswered = (id: string, launch: string, question: string) => given.get(id)?.launch === launch && given.get(id)!.questions.has(question);
+  // The host names no question twice in one start, so one it no longer asks and whose answer it told of is not needed.
+  function forget(id: string, questions: Map<string, boolean>) {
+    const asked = conversations.get(id)?.state?.question?.id;
+    for (const [question, told] of questions) {
+      if (questions.size <= maximumGiven) return;
+      if (told && question !== asked) questions.delete(question);
+    }
+  }
   const notify = () => { for (const listener of [...listeners]) listener(); };
 
   function watch(id: string, entry: { abort: AbortController; timer: unknown }) {
@@ -84,6 +93,7 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
           conversations.set(id, { state: event.state, rows: applyAgentEvent(had.rows, event) });
           // Another start of the program knows nothing of what the one before was answered.
           const told = answers.get(id);
+          if (given.has(id) && given.get(id)!.launch !== event.state.launch) given.delete(id);
           if (told?.some(answer => answer.launch !== event.state.launch)) answers.set(id, told.filter(answer => answer.launch === event.state.launch));
           notify();
         }
@@ -210,11 +220,14 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
     async answer(id: string, shown: TerminalAgentStateItem, answer: string) {
       const host = epoch;
       const question = shown.question;
+      // What an earlier start of the agent asked is asked by nobody any more, and its answer changes nothing of this one.
+      const now = conversations.get(id)?.state;
+      if (now && now.launch !== shown.launch) return;
       // One answer for a question: another one only when the host said that the first was not given.
       if (!question || !host || isAnswered(id, shown.launch, question.id)) return;
-      if (given.get(id)?.launch !== shown.launch) given.set(id, { launch: shown.launch, questions: new Set() });
-      const once = given.get(id)!.questions.add(question.id);
-      const sent: AgentAnswer = { launch: shown.launch, question: question.id, title: question.title, asked: question.text.slice(0, maximumAsked),
+      if (given.get(id)?.launch !== shown.launch) given.set(id, { launch: shown.launch, questions: new Map() });
+      const once = given.get(id)!.questions.set(question.id, false);
+      const sent: AgentAnswer = { launch: shown.launch, question: question.id, kind: question.kind, title: question.title, asked: question.text,
         chosen: question.options.find(option => option.id === answer)?.label ?? answer, status: "sending", reason: null };
       // What is not known of the answers before stays to be told.
       answers.set(id, [...(answers.get(id) ?? noAnswers).filter(answer => answer.question !== question.id), sent]);
@@ -223,6 +236,7 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
       const reply = await api.answer({ expectedEpoch: host, terminal: id, launch: shown.launch, generation: shown.generation, question: question.id, answer }).catch(() => null);
       const came = { ...sent, status: reply?.status ?? "uncertain", reason: reply?.reason ?? null };
       if (came.status === "refused") once.delete(question.id);
+      else forget(id, once.set(question.id, true));
       // An answer that was taken leaves nothing to tell.
       answers.set(id, (answers.get(id) ?? noAnswers).flatMap(answer => answer !== sent ? [answer] : came.status === "answered" ? [] : [came]));
       notify();
@@ -232,8 +246,8 @@ export function createAgentChats(api: AgentChatApi, timers = { set: (run: () => 
     /** The answers of this start of the agent that are on their way or that the user has to be told of, the oldest first. */
     answered: (id: string) => answers.get(id) ?? noAnswers,
     /** The user has read what came of an answer: it is not told again. */
-    readAnswer(id: string, question: string) {
-      answers.set(id, (answers.get(id) ?? noAnswers).filter(answer => answer.question !== question || answer.status === "sending"));
+    readAnswer(id: string, launch: string, question: string) {
+      answers.set(id, (answers.get(id) ?? noAnswers).filter(answer => answer.launch !== launch || answer.question !== question || answer.status === "sending"));
       notify();
     },
     /** The commands the running agent lists for what follows a slash; null when it gives no list. */
