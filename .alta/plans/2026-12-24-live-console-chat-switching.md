@@ -496,9 +496,10 @@ terminal with Console only.
   while the record is read again stand where the record has them. Codex counts the host's own clock. The page scopes
   answers to the start of the agent, bounds what it remembers, shows all of what was asked, and scrolls when a low
   panel has no room.
-- [ ] D1, for the user to decide: at a break between rows, one blank, two blanks and sometimes a line end draw the
+- [x] D1, decided by the user (eyecat, 2026-12-26): Chat keeps pressing Enter for a message that wraps, as built.
+  The reviewer had asked to withhold it. At a break between rows, one blank, two blanks and sometimes a line end draw the
   same screen, so the screen alone does not prove the message. The host relies on the editor having been empty, the
-  text being its own paste and nobody having typed since. The literal rule would leave every message longer than a
+  text being its own paste and nobody having typed since. The literal rule would have left every message longer than a
   row in Console, unsent.
 - Open from the fifth review: some link tests wait for a time instead of a signal. The fixes were not reviewed
   independently.
