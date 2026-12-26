@@ -424,9 +424,12 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   again as another one. A message is delivered when the `UserPromptSubmit` hook says so. The hook of a permission
   request is held while Console shows the same question, until its own call ends, its turn ends or Console shows the
   editor again; an answer chosen in Chat is what the hook is answered with, and counts as given only once the tool or
-  the transcript says so, for a choice with the same question and the same option. A call Chat answered is never taken
-  for the call of another question like it. A hook that asks something or changes the session ends a message on its way
-  before the transcript is read for it. That Console shows its editor again closes the card and proves nothing. A transcript that does not answer holds up neither a hook nor the end of the link. The list after a slash is read from the command and skill files
+  the transcript says so, for a choice with the same question and the same option. The calls Chat
+  answered are remembered for the whole launch, also when the transcript is rewritten or a session is resumed: such a call
+  told again is not taken for the call of another question like it, and past the most that are remembered
+  (`ClaudeConversation.MaximumAnswers`) questions are left to Console. A hook that asks something or changes the session
+  ends a message on its way as soon as it is parsed, before the transcript is read for it; one that can change the
+  session holds answers back too. What the hook was already given cannot be called back. That Console shows its editor again closes the card and proves nothing. A transcript that does not answer holds up neither a hook nor the end of the link. The list after a slash is read from the command and skill files
   of the folder and of the user (`ClaudeCommands`); no second Claude Code is started to list more.
   Antigravity CLI runs a server in the process of its interface. It is not documented, so the host uses it only with
   the versions it was run with (`AntigravityLink.ServerVersions`) and reads every other version from what the program
@@ -439,24 +442,30 @@ The page is trusted; what it shows often is not. Each boundary has one owner:
   being written, one that waits is a question), the commands and skills are asked of it, and a question is answered
   with a body built only from what the step said, since the server reads a body it does not expect as a refusal.
   A question is answered once for its step, its call and the answers the step took before, also after the stream starts
-  again or words it differently, and only the answer the step takes next says the outcome. A stream that ends closes the conversation until another one tells it again; its answer, its
+  again or words it differently; one whose call has no name is left to Console. Right before the answer leaves, the
+  question has to be the one the user read: a step that asks something else by then gets none. The outcome is what the
+  step took next, when it names the same call, request and place; otherwise it is reported as uncertain. A stream that ends closes the conversation until another one tells it again; its answer, its
   first update and the rest of an update that began each have a deadline, while an open stream may stay silent.
   Without the server (another version, one that does not start, does not answer a pulse beside the stream, sends an
   update too large to read, or shows another conversation than the state file says), the state file says which
   conversation is shown and whether the agent works or waits, and the transcript the program writes is the record:
   no text while it is written, no command list, and questions are answered in Console; a screen without the editor
-  counts as a question, since the state tells of tool confirmations only. A state that cannot be read for a few looks
-  closes the conversation; from the first look that finds one, or a state that names none or another conversation than
-  the one that is open, nothing is sent or answered. The transcript dates a message by whole seconds: the same words
-  sent in Console in the second Chat pressed Enter cannot be told from those of Chat. A conversation that was compacted is
+  counts as a question, since the state tells of tool confirmations only. From the first look that finds a state that
+  cannot be read, names no conversation or names another one than the one that is open, nothing is sent or answered; after
+  a few such looks the conversation is closed, whatever the log says, until the state names one. Naming none is normal
+  only before the first conversation of the launch. A message counts as delivered when its step is dated from Enter on
+  and not later than now. The transcript has whole seconds: the same words sent in Console in the second Chat pressed
+  Enter cannot be told from those of Chat. A conversation that was compacted is
   another one for a draft.
   Both agents take a message of Chat by a paste in the terminal and the Enter key (`TypedMessage`), so that it runs
   with the model and the mode the interface shows. `AgentEditor` reads their editor from the screen: the rows between
   two rules, with the mark of the prompt and the cursor in them. The paste is written only in an empty editor, which
-  a shell mode, a menu or a question is not; Enter only when the editor shows exactly the message, spaces included,
-  nobody typed since, and the conversation and its questions are the same. The rows are compared with what the message
+  a shell mode, a menu or a question is not; Enter only when the editor shows the rows the message draws, nobody typed
+  since, and the conversation and its questions are the same. The rows are compared with what the message
   draws in that width: a line goes on in the next row only where that agent breaks it (`AgentPrompt`), measured on the
-  versions named there. What a screen does not show (a tab, blanks before a line break) is never taken to be there;
+  versions named there. At such a break the screen does not say everything: one blank, two, or a line end can draw the
+  same rows. There the host relies on the editor having been empty and on the text being its own paste, not on the
+  screen alone. What a screen does not show (a tab, blanks before a line break) is never taken to be there;
   the cursor tells the blanks that end the message. A message the editor shows as a mark
   (`[Pasted text]`) or only in part is left there without Enter, and Chat says so. All of it is checked again by the
   task that writes to the program, right before it writes (`DesktopTerminal.WriteWhen`); the program can still change

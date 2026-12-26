@@ -485,5 +485,20 @@ terminal with Console only.
   taken. Codex and the host count the same deadline.
 - Not a defect: C11 held that a file `.claude/commands/clear.md` must not make `/clear` a command of the files. Claude
   Code 2.1.358 runs that file for `/clear`, so Enter is right.
-- Open from it: two events in the same second of an Antigravity transcript cannot be told apart. These fixes were not
-  reviewed independently.
+- Open from it: two events in the same second of an Antigravity transcript cannot be told apart.
+- [x] Fifth review, of the two code commits of those fixes (2026-12-26): 15 findings (D1 to D15); D2 to D15 are fixed as
+  follows. Answers: an answer that did not leave yet is tied to the question the user read, not only to its place;
+  Antigravity's outcome has to name the same call, request and address; a question whose call has no name is
+  Console's; the calls answered for Claude Code are remembered for the launch, 4,096 at most; no answer is taken
+  while a hook that can change the session is read. Conversations: once one was known, a state that names none closes
+  it after a few looks and opens nothing; a line counts as a step by one check. Delivery: times are compared as
+  precisely as they are written, and one that is malformed or still to come is not believed. Rows that are kept
+  while the record is read again stand where the record has them. Codex counts the host's own clock. The page scopes
+  answers to the start of the agent, bounds what it remembers, shows all of what was asked, and scrolls when a low
+  panel has no room.
+- [ ] D1, for the user to decide: at a break between rows, one blank, two blanks and sometimes a line end draw the
+  same screen, so the screen alone does not prove the message. The host relies on the editor having been empty, the
+  text being its own paste and nobody having typed since. The literal rule would leave every message longer than a
+  row in Console, unsent.
+- Open from the fifth review: some link tests wait for a time instead of a signal. The fixes were not reviewed
+  independently.
