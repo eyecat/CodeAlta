@@ -64,7 +64,7 @@ import { archivedSessions, loadWorkspace, omittedSessions, sessionListChange, se
 import { History } from "./HistoryPanel";
 import { BackgroundCallsContext } from "./BackgroundTaskViews";
 import { backgroundCalls, runningBackgroundTasks, type BackgroundCallState } from "./backgroundTasks";
-import { MessageLinksContext } from "./TimelineMessage";
+import { MessageCopyReporterContext, MessageLinksContext } from "./TimelineMessage";
 import { markdownHrefKind, openMarkdownLink, type MarkdownLinkScope } from "./markdownLinks";
 import { createMarkdownImageCache, markdownImageRequest, type MarkdownImages } from "./markdownImages";
 import { MarkdownChartDataContext, MarkdownImagesContext, MarkdownLinkScopeContext, TerminalPasteContext } from "./MarkdownContent";
@@ -257,6 +257,7 @@ import { WorkflowsPanel } from "./workflows/WorkflowsPanel";
 import { RunTab } from "./workflows/RunTab";
 import { OpenRunContext } from "./workflows/openRun";
 import { createMessageReader, MessageReaderContext } from "./wholeMessage";
+import type { MessageCopyFailure } from "./messageCopy";
 import { createWorkflowsHub } from "./workflows/workflowsHub";
 import { ScriptRunActionsContext } from "./scriptCard/SaveAsScript";
 import { SessionResumeContext } from "./resumeCard/TimelineResumeCard";
@@ -355,7 +356,7 @@ import { GeneralSettings } from "./GeneralSettings";
 import { createHostLiveness, hostCheckInterval, hostPingInterval } from "./hostLiveness";
 import { createSlowCallWatch, installLocalCallPolicy } from "./localCalls";
 import { closingPingInterval, readHostClosing, type HostClosing } from "./hostClosing";
-import { reportToHost } from "./hostReport";
+import { createPageReports } from "./hostReport";
 import { collectSessionRetention, createSessionRetention, navigationStillWanted, type NavigationMoment } from "./sessionRetention";
 import { publishSessionRetention, watchSessionRetention } from "./sessionRetentionRpc";
 import { SessionRetentionGate } from "./SessionRetentionGate";
@@ -616,7 +617,8 @@ const demoMode = import.meta.env.VITE_DEMO_MODE === "true";
 // The account of Claude Code the last cloud session was started with: the next one starts with it.
 const cloudProviderKey = "codealta.desktop.cloudProvider.v1";
 // Every call of the page to its host waits for its answer: none is given up on a timer, and a slow one is logged.
-if (!demoMode) installLocalCallPolicy(createSlowCallWatch(reportToHost));
+const { reportToHost, reportSlowCall } = createPageReports((level, message) => boot.report({ level, message }));
+if (!demoMode) installLocalCallPolicy(createSlowCallWatch(reportSlowCall));
 const noSubscription = () => () => { };
 const noBookmarkProjects: readonly { id: string; name: string }[] = [];
 type View = "workspace" | SettingsPageId | "plugin";
@@ -3620,7 +3622,16 @@ function App({ initialWindow = null }: { initialWindow?: WindowsCurrentResponse 
     if (epoch) void terminals.open({ expectedEpoch: epoch, address }).catch(() => { /* The link is not opened. */ });
   }));
   const terminalList = useSyncExternalStore(terminalWorkspace.hub.subscribe, terminalWorkspace.hub.list);
+  const terminalSystem = useSyncExternalStore(terminalWorkspace.hub.subscribe, terminalWorkspace.hub.system);
   const [terminalLook, setTerminalLook] = useState(() => restoreTerminalLook(() => localStorage.getItem(terminalLookKey)));
+  // Another window can change the terminal options. Only the main window reports the shared shell to the host.
+  useEffect(() => {
+    const changed = (event: StorageEvent) => {
+      if (event.key === terminalLookKey || event.key === null) setTerminalLook(restoreTerminalLook(() => localStorage.getItem(terminalLookKey)));
+    };
+    window.addEventListener("storage", changed);
+    return () => window.removeEventListener("storage", changed);
+  }, []);
   useEffect(() => { terminalWorkspace.setLook(terminalLook); }, [terminalWorkspace, terminalLook]);
   function changeTerminalLook(look: TerminalLook) {
     setTerminalLook(look);
@@ -4825,6 +4836,8 @@ function App({ initialWindow = null }: { initialWindow?: WindowsCurrentResponse 
     recentSessionCount, setRecentSessionCount: setRecentSessionCount, subAgentCount, setSubAgentCount,
     railCollapsed: railState.desktopCollapsed, setRailCollapsed: setDesktopCollapsed, titleBarButtons, setTitleBarButtons, confirms, setConfirm, singleTab, setSingleTab, keepHiddenTabs, setKeepHiddenTabs,
     language: language.choice, setLanguage: language.setLanguage,
+    terminalShell: terminalLook.shell, terminalProfiles: terminalSystem?.profiles, defaultLabel: t("Default"),
+    setTerminalShell: shell => changeTerminalLook({ ...terminalLook, shell }),
     showOthers, setShowOthers,
     hideReleaseNotes: releaseNotesPreferences.hideOnStartup, setHideReleaseNotes: hideOnStartup => keepReleaseNotesPreferences({ ...releaseNotesPreferences, hideOnStartup }) });
   useWindowSettingsBridge(secondary ? null : settingsHub, !!pluginEpoch, windowSettings);
@@ -4833,6 +4846,7 @@ function App({ initialWindow = null }: { initialWindow?: WindowsCurrentResponse 
   // The controls of the settings read their value again when the page changes one, or someone else changed one.
   const [settingsChanges, setSettingsChanges] = useState(0);
   const settingsRevision = useMemo(() => ({ windowSettings, settingsChanges }), [windowSettings, settingsChanges]);
+  const terminalShellSetting = settingEntries.find(entry => entry.id === "general.terminal_shell" && entry.available);
   const instanceSetting = settingEntries.find(entry => entry.id === "instance.id" && entry.available);
   // The pages of the plugins in Settings: their settings canvases, and a page for the settings of a plugin that has none.
   const allPluginPages = useMemo(() => [...pluginPages, ...typedSettingsPages(settingEntries)], [pluginPages, settingEntries]);
@@ -8351,7 +8365,7 @@ function App({ initialWindow = null }: { initialWindow?: WindowsCurrentResponse 
                 onHeight={height => setComposerHeights(sizes => rememberComposerHeight(sizes, composerSizeKey(status?.hostEpoch ?? null, projectId, draftScope), height))}>
                 {/* The first prompt of a session to start on another machine or in the cloud names no skill: it is not read for them there. */}
                 <ArtifactTypesContext.Provider value={draftMachine || draftCloud ? null : artifactTypes}><SkillChoicesContext.Provider value={draftMachine || draftCloud ? null : skillChoices}>
-                <ReadOnlyComposer key={draftScope} sessionId={draftScope} provider={null} draftIndicators={draftIndicators} folder={selectedProject?.path ?? null}
+                <ReadOnlyComposer key={draftScope} sessionId={draftScope} provider={draftMachine || draftCloud ? null : draftProviderKey || null} draftIndicators={draftIndicators} folder={selectedProject?.path ?? null}
                   // The commands of a session to start run in the folder of its project, on this computer.
                   shell={{ store: shellCommands, slot: draftShellSlot,
                     target: selectedProject && !selectedProject.archived && !draftCloud && !draftMachine ? { projectId: selectedProject.id } : null }}
@@ -8424,6 +8438,7 @@ function App({ initialWindow = null }: { initialWindow?: WindowsCurrentResponse 
           : null}
         turnAlerts={owned && typeof shellPreferences?.turnAlerts === "string" ? { mode: turnAlertMode(shellPreferences.turnAlerts), platform: shellPreferences.platform, set: setTurnAlerts } : null}
         externalEditor={owned ? { api: externalEditorSettings, onChanged: externalOpener.accept } : null}
+        terminalShell={owned && terminalShellSetting && terminalSystem?.profiles.length ? { entry: terminalShellSetting, source: settingValues, revision: settingsRevision } : null}
         instance={owned && instanceSetting ? { entry: instanceSetting, source: settingValues, revision: settingsRevision } : null} />
       : settingsSection === "permissions" ? <PermissionSettings confirms={{ ...confirms, set: setConfirm }} tools={owned && status?.hostEpoch ? { epoch: status.hostEpoch, api: globalConfig } : null}
         managed={owned && status?.hostEpoch ? { epoch: status.hostEpoch, api: managedPolicy } : null}
@@ -9338,7 +9353,10 @@ function SessionWorkspace({ positionKey, composerOwner, sideQuestions, shellComm
     [toolRecords, pluginEpoch, session.id, rewinds]);
   // The whole text of a message the history page shows the start of, read when its card asks for it.
   const readMessage = useMemo(() => pluginEpoch === null ? null : createMessageReader(toolCalls.readMessage, pluginEpoch, session.id),
-    [pluginEpoch, session.id]);
+    [pluginEpoch, session.id, rewinds]);
+  const reportMessageCopyFailure = useCallback((reason: MessageCopyFailure) => {
+    reportToHost("warning", `Message copy failed: ${reason}.`);
+  }, []);
   // The window of a fork or a rewind of this session: a command, a prompt of the timeline or the menu of its row
   // asks for it, and the pane that has the session shows it.
   const branchRequest = useSyncExternalStore(branch ? branch.requests.subscribe : noSubscription, () => branch?.requests.forSession(session.id) ?? null);
@@ -9425,7 +9443,7 @@ function SessionWorkspace({ positionKey, composerOwner, sideQuestions, shellComm
   const [quoteComposer, setQuoteComposer] = useState<{ insertQuote: (quote: string) => boolean } | null>(null);
   const canQuoteSelection = !demoMode && ownedSession && !session.archived && !heldElsewhere
     && !inCloud(session) && !elsewhere.covers && observing && askMode === "none" && canAdmit();
-  return <ArtifactTypesContext.Provider value={session.machineId ? null : artifactTypes}><SkillChoicesContext.Provider value={session.machineId ? null : skillChoices}><MarkdownLinkScopeContext.Provider value={linkScope}><SessionResumeContext.Provider value={resumeHub}><ScriptRunActionsContext.Provider value={scriptActions}><ClaudeCliEpochContext.Provider value={cliHost}><BackgroundCallsContext.Provider value={backgroundCallStates}><PaneObservingContext.Provider value={observing}><MessageReaderContext.Provider value={readMessage}><div className="session-workspace" data-side-source={canAskSideQuestion(ownedSession, session, inCloud(session)) ? session.id : undefined} data-quote-target={canQuoteSelection && quoteComposer ? "true" : undefined} inert={!canAdmit() || !visible} data-active={active} style={ownWidth} ref={composer.workspaceRef} onFocusCapture={onActivate} onPointerDownCapture={onActivate} {...timelineFind.keys}>
+  return <ArtifactTypesContext.Provider value={session.machineId ? null : artifactTypes}><SkillChoicesContext.Provider value={session.machineId ? null : skillChoices}><MarkdownLinkScopeContext.Provider value={linkScope}><SessionResumeContext.Provider value={resumeHub}><ScriptRunActionsContext.Provider value={scriptActions}><ClaudeCliEpochContext.Provider value={cliHost}><BackgroundCallsContext.Provider value={backgroundCallStates}><PaneObservingContext.Provider value={observing}><MessageCopyReporterContext.Provider value={reportMessageCopyFailure}><MessageReaderContext.Provider value={readMessage}><div className="session-workspace" data-side-source={canAskSideQuestion(ownedSession, session, inCloud(session)) ? session.id : undefined} data-quote-target={canQuoteSelection && quoteComposer ? "true" : undefined} inert={!canAdmit() || !visible} data-active={active} style={ownWidth} ref={composer.workspaceRef} onFocusCapture={onActivate} onPointerDownCapture={onActivate} {...timelineFind.keys}>
     {infoOpen && <SessionInfoDialog info={sessionInfoView(snapshot, session, selectedProjectId)} demo={demoMode} onClose={closeInfo}
       // The conversation of the Claude Code CLI the session continues: read when the window opens; another provider has none.
       conversation={ownedSession && !demoMode && session.providerConversation === true
@@ -9535,7 +9553,7 @@ function SessionWorkspace({ positionKey, composerOwner, sideQuestions, shellComm
             asks={askActions} inputs={inputReviewer} permissions={permissionReviewer} /> : null} />
         </div>
       </>}
-  </div></MessageReaderContext.Provider></PaneObservingContext.Provider></BackgroundCallsContext.Provider></ClaudeCliEpochContext.Provider></ScriptRunActionsContext.Provider></SessionResumeContext.Provider></MarkdownLinkScopeContext.Provider></SkillChoicesContext.Provider></ArtifactTypesContext.Provider>;
+  </div></MessageReaderContext.Provider></MessageCopyReporterContext.Provider></PaneObservingContext.Provider></BackgroundCallsContext.Provider></ClaudeCliEpochContext.Provider></ScriptRunActionsContext.Provider></SessionResumeContext.Provider></MarkdownLinkScopeContext.Provider></SkillChoicesContext.Provider></ArtifactTypesContext.Provider>;
 }
 
 function DemoConversation({ session }: { session: WorkspaceSession }) {

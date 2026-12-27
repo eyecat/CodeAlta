@@ -97,7 +97,7 @@ Click the project or the branch for the **Workspace** popover: switch the branch
 ## Below the editor
 
 - **The Agent chip**, on the left: the agent prompt, the provider and model, the reasoning effort, a shield for the [permission mode](#permission-modes), and an eye when [review before commit](../reviews.md#review-before-commit) is on. Click it to change them (see [Agent and model](#agent-and-model)).
-- On the right: the sub-agents at work (click to open or [stop them](../sessions/delegation.md#stopping-sub-agents)), the context ring with the tokens used and the window size (click for [context usage](#context-usage)), the prompt cache timer, a warning when the sign-in of the provider ends soon, the **⋯** menu, Stop, the [microphone](../speech.md) and Send.
+- On the right: the sub-agents at work (click to open or [stop them](../sessions/delegation.md#stopping-sub-agents)), the selected provider's usage gauges (click for [Provider usage](../model-providers/readme.md#subscription-usage)), the context ring with the tokens used and the window size (click for [context usage](#context-usage)), the prompt cache timer, a warning when the sign-in of the provider ends soon, the **⋯** menu, Stop, the [microphone](../speech.md) and Send.
 
 The **⋯** menu holds **Session info** (a report of the session for troubleshooting or handoff), **Reminders**, [Attachments…](#attachments-of-a-session), [Remote Control](#remote-control), **Compact the conversation**, **Archive**, **Expand prompt editor**, **Insert equation**, **Insert model or agent prompt**, **New artifact**, **N active providers** and, while the session works, **Steer the running turn** and **Enqueue for the next turn**. A number or a dot on **⋯** says something inside needs you.
 
@@ -320,9 +320,11 @@ The timeline shows:
 | `Ctrl+F` (`Cmd+F` on macOS) | [Find in the session](../search.md#find-in-a-session), with every match marked and counted (desktop) |
 | Arrows, `Page Up`, `Page Down`, `Home`, `End` | Scroll, after a click in the timeline (desktop) |
 
+On Desktop and on your phone, the timeline formats your prompts as Markdown but shows tags and type arguments such as `<EditForm>` and `List<T>` as text. Use a code block to keep indentation and spacing.
+
 CodeAlta Desktop opens a session on its latest messages; earlier turns load as you scroll up. **Load all messages**, at the top, loads them all; **Stop** keeps what was loaded.
 
-A very long message shows its start, with a line that says the rest is too long to show there: **Show the whole message** reads the rest.
+A very long message shows its start, with a line that says the rest is too long to show there: **Show the whole message** reads the rest. The message's **Copy** button reads the whole message without expanding it, including in a remote session. If the message cannot be read or the clipboard refuses it, the row says why and how to retry; it never silently copies only the visible start. The failure code is recorded in **Logs**, without the message or clipboard contents.
 
 ### Focused timeline
 

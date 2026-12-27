@@ -458,6 +458,8 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .copy-markdown:hover { color: var(--text); }
 .copy-copied { color: var(--green); }
 .copy-failed { color: var(--red); }
+.message-copy-failure { color: var(--red); font-size: 12px; margin: 4px 0; overflow-wrap: anywhere; }
+.timeline-message .copy-markdown:is(.copy-copying, .copy-failed) { opacity: 1; pointer-events: auto; }
 .timeline-summary { overflow-wrap: anywhere; color: var(--muted) !important; font-size: 12px; }
 .timeline-primary-code { display: block; width: fit-content; max-width: 100%; margin-top: 5px; padding: 3px 6px; overflow: hidden; border-radius: 5px; background: var(--panel-3); font: 11px/1.45 var(--code-font); text-overflow: ellipsis; white-space: nowrap; }
 .long-message-toggle { display: inline-flex; align-items: center; gap: 5px; margin-top: 6px; }
@@ -1589,6 +1591,51 @@ dialog.session-info-dialog > .app-window .session-info-fields dd small { display
 .context-usage[data-intent="warning"] .context-usage-text { color: #d1980b; }
 .context-usage[data-intent="danger"] .context-usage-text { color: var(--red); }
 .context-usage-tokens { color: var(--muted); }
+
+/* Subscription windows sit beside, but are never combined with, the context window. */
+.provider-usage-trigger.bp6-button { height: 28px; min-height: 28px; padding: 0 6px; color: var(--muted); }
+.provider-usage-gauges { display: inline-flex; align-items: center; gap: 8px; }
+.provider-usage-gauge, .provider-usage-gauge-empty { display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: 3px 4px; min-width: 22px; color: var(--muted); font-size: 11px; line-height: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.provider-usage-percent { color: var(--text); font-weight: 600; }
+.provider-usage-bar { grid-column: 1 / -1; height: 4px; overflow: hidden; border-radius: 2px; background: color-mix(in srgb, var(--text) 16%, transparent); }
+.provider-usage-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .3s ease; }
+.provider-usage-gauge[data-intent="warning"] .provider-usage-bar > span { background: #d1980b; }
+.provider-usage-gauge[data-intent="danger"] .provider-usage-bar > span { background: var(--red); }
+.provider-usage-gauge[data-intent="warning"] .provider-usage-percent { color: #d1980b; }
+.provider-usage-gauge[data-intent="danger"] .provider-usage-percent { color: var(--red); }
+.provider-usage-gauge-empty .provider-usage-bar { height: 0; border-top: 2px dashed color-mix(in srgb, var(--text) 35%, transparent); border-radius: 0; background: none; }
+.provider-usage-quick-view { width: min(420px, calc(100vw - 24px)); max-height: var(--provider-usage-room, calc(100vh - 100px)); display: flex; flex-direction: column; padding: 10px 12px 12px; gap: 8px; }
+.provider-usage-quick-view[data-columns="2"] { width: min(760px, calc(100vw - 24px)); }
+.provider-usage-quick-view[data-columns="3"] { width: min(1120px, calc(100vw - 24px)); }
+.provider-usage-quick-view > header, .provider-usage-entry > header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.provider-usage-quick-view > header > strong { flex: 1; }
+.provider-usage-quick-view > header > .bp6-switch { margin: 0 6px 0 0; }
+.provider-usage-entries { overflow: auto; min-height: 0; display: grid; gap: 8px; --usage-headroom: color-mix(in srgb, var(--text) 16%, transparent); }
+/* Columns of even height, read from top to bottom; a panel without room for two of them has one. */
+.provider-usage-columns { min-width: 0; columns: 290px 1; column-gap: 8px; }
+.provider-usage-columns:empty { display: none; }
+[data-columns="2"] .provider-usage-columns { column-count: 2; }
+[data-columns="3"] .provider-usage-columns { column-count: 3; }
+.provider-usage-entry { break-inside: avoid; min-width: 0; display: grid; gap: 8px; padding: 8px 10px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.provider-usage-entry:not(:last-child) { margin-bottom: 8px; }
+.provider-usage-entry > header strong { overflow-wrap: anywhere; min-width: 0; }
+.provider-usage-entry > header small { margin-left: auto; color: var(--muted); }
+.provider-usage-entries p { margin: 0; color: var(--muted); font-size: 12px; }
+.provider-usage-quick-view .subscription-limits { gap: 10px; }
+.provider-usage-quick-view .subscription-limit { gap: 5px; }
+.provider-usage-quick-view .subscription-limit-head { flex-wrap: wrap; gap: 4px 12px; }
+.provider-usage-quick-view .subscription-limit-name { overflow-wrap: anywhere; }
+/* The logo goes first (the Agent chip has it), then the percentages; the bars and their periods stay. */
+.prompt-surface:not([data-density="wide"]) .provider-usage-gauges > :first-child { display: none; }
+.prompt-surface[data-density="medium"] .provider-usage-gauges { gap: 6px; }
+.prompt-surface[data-density="medium"] .provider-usage-gauge { column-gap: 3px; }
+.prompt-surface[data-density="medium"] .provider-usage-trigger.bp6-button { padding: 0 3px; }
+.prompt-surface:is([data-density="narrow"], [data-density="tiny"]) .provider-usage-percent { display: none; }
+/* The windows then stack, each bar after its period: side by side they would take the room of the model name. */
+.prompt-surface:is([data-density="narrow"], [data-density="tiny"]) .provider-usage-gauges { display: grid; gap: 0; }
+.prompt-surface:is([data-density="narrow"], [data-density="tiny"]) .provider-usage-gauge { grid-template-columns: auto 11px; align-items: center; gap: 3px; min-width: 0; color: var(--text); font-size: 10px; }
+.prompt-surface:is([data-density="narrow"], [data-density="tiny"]) .provider-usage-gauge .provider-usage-bar { grid-column: auto; }
+.prompt-surface:is([data-density="narrow"], [data-density="tiny"]) .provider-usage-trigger.bp6-button { padding: 0 1px; }
 .prompt-generation-rate { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .context-usage-details { display: flex; flex-direction: column; gap: 14px; padding: 16px 18px; overflow: auto; }
 .context-usage-headline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
@@ -3710,7 +3757,7 @@ dialog.mcp-session-dialog[open] > .app-window > .app-window-body { padding: 0; }
 /* Where the chip has no room, the reasoning gives way first, then the agent prompt, then the provider; the model name last. */
 .prompt-surface .composer-selection-part { flex: 0 1 auto; min-width: 0; overflow: hidden; }
 .prompt-surface .composer-selection-reasoning { flex-shrink: 1000; }
-.prompt-surface .composer-selection-agent { flex-shrink: 100; }
+.prompt-surface .composer-selection-agent { flex-shrink: 100; min-width: 16px; }
 .prompt-surface .composer-selection-model { flex-shrink: 1; }
 .prompt-surface .composer-selection-permission { flex-shrink: 0; }
 .prompt-surface .composer-selection-part > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3842,23 +3889,29 @@ dialog.mcp-session-dialog[open] > .app-window > .app-window-body { padding: 0; }
 /* The tiniest surface keeps the icon of the changes; the code editor stays in the Workspace popover. */
 .prompt-surface[data-density="tiny"] .workspace-chip-changes .workspace-chip-counts, .prompt-surface[data-density="tiny"] .workspace-chip-editor { display: none; }
 /* The reasoning is the first part of the Agent chip to go (it stays in its tooltip and its form), the agent prompt the
-   next, then the provider; the model name stays. The tiniest surface also drops the separators and the caret of the chip. */
+   next, then the provider; the model name stays. Narrow surfaces also drop the separators and the caret of the chip. */
 .prompt-surface:is([data-density="narrow"], [data-density="tiny"]) .composer-selection-reasoning { display: none; }
 .prompt-surface[data-density="tiny"] .composer-selection-agent { display: none; }
 .prompt-surface[data-density="tiny"] .composer-selection-provider { display: none; }
-.prompt-surface[data-density="tiny"] .composer-selection-part + .composer-selection-part::before { content: none; }
-.prompt-surface[data-density="tiny"] .composer-selection.bp6-button { gap: 6px; padding: 0 7px; }
-.prompt-surface[data-density="tiny"] .composer-selection.bp6-button > svg:last-child { display: none; }
-.prompt-surface[data-density="tiny"] .composer-selection .bp6-button-text { gap: 6px; }
+.prompt-surface:is([data-density="tiny"], [data-density="narrow"]) .composer-selection-part + .composer-selection-part::before { content: none; }
+.prompt-surface:is([data-density="tiny"], [data-density="narrow"]) .composer-selection.bp6-button { gap: 6px; padding: 0 7px; }
+.prompt-surface:is([data-density="tiny"], [data-density="narrow"]) .composer-selection.bp6-button > svg:last-child { display: none; }
+.prompt-surface:is([data-density="tiny"], [data-density="narrow"]) .composer-selection .bp6-button-text { gap: 6px; }
 .prompt-surface[data-density="tiny"] .composer-selection-model-name { min-width: 4ch; }
-.prompt-surface[data-density="tiny"] .prompt-surface-end, .prompt-surface[data-density="tiny"] .prompt-surface-meters { gap: 0; }
+/* At the tightest width show the bars alone, the short period above, with their periods in the tooltip and quick view. */
+.prompt-surface[data-density="tiny"] .provider-usage-period { display: none; }
+.prompt-surface[data-density="tiny"] .provider-usage-gauges { gap: 4px; }
+.prompt-surface[data-density="tiny"] :is(.provider-usage-gauge, .provider-usage-gauge-empty) { grid-template-columns: 16px; min-width: 0; }
+.prompt-surface[data-density="tiny"] .provider-usage-trigger.bp6-button { min-width: 20px; padding: 0 2px; }
+.ide-shell .prompt-surface[data-density="tiny"] .composer-toolbar { gap: 3px; }
+.prompt-surface:is([data-density="tiny"], [data-density="narrow"]) :is(.prompt-surface-end, .prompt-surface-meters) { gap: 0; }
 .ide-shell .prompt-surface[data-density="tiny"] .history-controls { gap: 4px; margin-left: 2px; }
-.prompt-surface[data-density="tiny"] .context-usage.bp6-button, .prompt-surface[data-density="tiny"] .prompt-cache-countdown { padding: 0 4px; }
+.prompt-surface:is([data-density="tiny"], [data-density="narrow"]) :is(.context-usage.bp6-button, .prompt-cache-countdown) { padding: 0 4px; }
 /* Where room is short the end of the sign-in keeps its warning alone; the time left is in its tooltip. */
 .prompt-surface:is([data-density="narrow"], [data-density="tiny"]) .sign-in-end { padding: 0 2px; }
 .prompt-surface:is([data-density="narrow"], [data-density="tiny"]) .sign-in-end > span { display: none; }
 .prompt-surface:is([data-density="tiny"], [data-density="narrow"]) .prompt-generation-rate { display: none; }
-.prompt-surface[data-density="tiny"] .prompt-cache-countdown svg { display: none; }
+.prompt-surface:is([data-density="tiny"], [data-density="narrow"]) .prompt-cache-countdown svg { display: none; }
 /* Nor does the ring of the context: its tokens stay, colored by its intent, and the model name keeps room in a wider font
    (San Francisco on macOS) than Segoe UI. */
 .prompt-surface[data-density="tiny"] .context-usage-ring { display: none; }
