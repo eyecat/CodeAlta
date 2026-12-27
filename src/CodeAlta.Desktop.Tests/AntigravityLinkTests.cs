@@ -415,6 +415,7 @@ public sealed class AntigravityLinkTests
 
         // The shell mode of the program has another mark: a message would run as a command.
         fixture.Editor("ls", '!');
+        await WaitFor(() => fixture.Agent.Editor('!') is not null);
         var refused = await fixture.Agent.SendAsync(generation, "rm -r .").WithinAsync(TestTime.Seconds(30));
         Assert.AreEqual("refused", refused.Status);
         Assert.AreEqual(string.Empty, fixture.Program.Typed);
