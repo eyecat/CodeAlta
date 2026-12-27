@@ -166,7 +166,7 @@ export const desktopShell = Object.freeze({
   resolveDeepLinkFolder: async () => ({ status: "unavailable", message: null }),
   hide: async () => ({ status: "unavailable" }), exit: async () => ({ status: "unavailable" }), watch: unavailable,
   pickFolder: async () => ({ status: "unavailable", path: null }), revealEntry: async () => ({ status: "unavailable" }),
-  pasteFiles: async () => ({ files: [] }),
+  pasteFiles: async () => ({ files: [], isImage: false }),
   readDroppedFile: async () => ({ status: "unavailable", name: null, mediaType: null, base64: null }),
 });
 export const providerLogin = unavailableService("status", "login", "logout");
@@ -305,7 +305,7 @@ export const windows = Object.freeze({ current: async () => ({ status: "unavaila
 export const pullRequestPrompts = Object.freeze({ list: async () => ({ status: "unavailable", items: [] }), save: unavailable, delete: unavailable });
 export const startPrompts = Object.freeze({ list: async () => ({ status: "unavailable", items: [] }), save: unavailable, delete: unavailable });
 export const promptImages = unavailableService("read", "list", "revealFile");
-export const toolCalls = unavailableService("read", "readJob", "observe");
+export const toolCalls = unavailableService("read", "readJob", "observe", "readMessage");
 // A browser preview runs no MCP server: no tool call has a view to open.
 export const mcpApps = unavailableService("open", "callTool", "readResource", "close");
 // A browser preview has no host that serves the page of an artifact in a frame of its own.

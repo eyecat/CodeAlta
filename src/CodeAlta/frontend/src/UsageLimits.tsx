@@ -106,31 +106,60 @@ export function UsageLimitList({ limits, now = Date.now() }: { limits: readonly 
   })}</div>;
 }
 
+// The host shares the same cooldown across all toolbar meters of a provider (ProviderUsageService.MeterFreshness).
+const meterInterval = 150_000;
+
 /**
- * Reads the usage of a provider when asked: on the first render that is `active`, and again on `refresh`. A host that
- * does not answer leaves the provider as one that has a usage, unless `knownToHaveOne` is false.
+ * Reads the usage of a provider when asked: on the first render that is `active`, on `reread` (using the host cache),
+ * and on `refresh` (asking the provider again). A host that does not answer leaves the provider as one that has a
+ * usage, unless this is a probe. A toolbar meter never triggers a first-time tool install on its own.
  */
-export function useProviderUsage(epoch: string | null, providerKey: string | null, active: boolean, api: Api = providerUsage, knownToHaveOne = true) {
-  const [response, setResponse] = useState<ProviderUsageResponse | null>(null);
+export function useProviderUsage(epoch: string | null, providerKey: string | null, active: boolean, api: Api = providerUsage, mode: "meter" | "panel" | "probe" = "panel") {
+  const [answer, setAnswer] = useState<{ epoch: string; providerKey: string; response: ProviderUsageResponse } | null>(null);
+  const response = answer?.epoch === epoch && answer.providerKey === providerKey ? answer.response : null;
   const [loading, setLoading] = useState(false);
   const [request, setRequest] = useState(0);
-  const refreshing = useRef(false);
-  useEffect(() => { setResponse(null); }, [epoch, providerKey]);
+  const requested = useRef<"refresh" | "reread" | null>(null);
   useEffect(() => {
     if (!active || !epoch || !providerKey) return;
     const abort = new AbortController();
-    const refresh = refreshing.current;
-    refreshing.current = false;
+    const refresh = requested.current === "refresh";
+    const passive = mode === "meter" && !requested.current;
+    requested.current = null;
+    let timer: number | undefined;
+    function whenVisible() {
+      if (document.visibilityState === "hidden") {
+        document.addEventListener("visibilitychange", whenVisible);
+        return;
+      }
+      document.removeEventListener("visibilitychange", whenVisible);
+      setRequest(value => value + 1);
+    }
+    function stop() {
+      abort.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", whenVisible);
+    }
+    if (passive && document.visibilityState === "hidden") { whenVisible(); return stop; }
     setLoading(true);
+    const failed: ProviderUsageResponse = { status: "failed", key: providerKey, supported: mode !== "probe", plan: null,
+      limits: [], observedAt: null, tool: null, sourceProviderKey: null };
+    const accept = (value: ProviderUsageResponse) => {
+      if (abort.signal.aborted) return;
+      setAnswer({ epoch, providerKey, response: value });
+      // A slow provider gets the full interval after it answers, not another request while it is still busy.
+      if (mode === "meter" && value.supported) timer = window.setTimeout(whenVisible, meterInterval);
+    };
     // First-time direct Codex usage reads may download the pinned Codex app-server (~160 MB).
-    void api.read({ expectedEpoch: epoch, key: providerKey, refresh }, { signal: abort.signal, timeoutMilliseconds: 600_000 })
-      .then(value => { if (!abort.signal.aborted) setResponse(value.key === providerKey || value.key === providerKey.toLowerCase() ? value : { ...value, status: "failed" }); },
-        () => { if (!abort.signal.aborted) setResponse({ status: "failed", key: providerKey, supported: knownToHaveOne, plan: null, limits: [], observedAt: null, tool: null, sourceProviderKey: null }); })
+    void api.read({ expectedEpoch: epoch, key: providerKey, refresh, passive }, { signal: abort.signal, timeoutMilliseconds: 600_000 })
+      .then(value => accept(typeof value?.key === "string" && value.key.toLowerCase() === providerKey.toLowerCase() ? value : failed),
+        () => accept(failed))
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
-    return () => abort.abort();
-  }, [api, epoch, providerKey, active, request, knownToHaveOne]);
-  const refresh = useCallback(() => { refreshing.current = true; setRequest(value => value + 1); }, []);
-  return { response, loading, refresh };
+    return stop;
+  }, [api, epoch, providerKey, active, request, mode]);
+  const refresh = useCallback(() => { requested.current = "refresh"; setRequest(value => value + 1); }, []);
+  const reread = useCallback(() => { requested.current = "reread"; setRequest(value => value + 1); }, []);
+  return { response, loading, refresh, reread };
 }
 
 /**
@@ -159,7 +188,7 @@ export function ProviderUsagePanel({ epoch, providerKey, api, whenSupported = fa
   codexPairing?: CodexUsagePairing;
 }) {
   const { t, locale } = useShellLanguage();
-  const { response, loading, refresh } = useProviderUsage(epoch, providerKey, true, api, !whenSupported);
+  const { response, loading, refresh } = useProviderUsage(epoch, providerKey, true, api, whenSupported ? "probe" : "panel");
   const [pairingBusy, setPairingBusy] = useState(false);
   const [installProgress, setInstallProgress] = useState<CodexInstallProgress | null>(null);
   const [pairingError, setPairingError] = useState<string | null>(null);

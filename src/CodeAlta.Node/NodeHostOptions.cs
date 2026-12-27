@@ -1,4 +1,6 @@
+using System.Net;
 using CodeAlta.Agent;
+using CodeAlta.Fleet.Channels;
 using CodeAlta.Fleet.Moves;
 using CodeAlta.Hosting;
 using CodeAlta.Orchestration.Runtime;
@@ -40,6 +42,9 @@ public sealed record NodeHostOptions
     /// (Tailscale, Dev Tunnels) and of the plugins. A test gives its own, so that it publishes nothing.
     /// </summary>
     public CodeAlta.Plugins.Abstractions.IPluginPrivateNetworkService? PrivateNetworks { get; init; }
+
+    /// <summary>Gets what names the addresses of a pairing link for the end point the node listens on. A test gives its own networks.</summary>
+    public Func<IPEndPoint, IReadOnlyList<string>> DescribeListener { get; init; } = FleetListenAddresses.Describe;
 
     /// <summary>Gets whether the host stays off the network for the catalog of models.dev. Default false.</summary>
     public bool Offline { get; init; }
@@ -88,10 +93,4 @@ public sealed record NodeHostOptions
 
     /// <summary>Gets the options of the automations, for tests (a clock, the credential kinds); null for the defaults.</summary>
     internal NodeAutomationOptions? Automations { get; init; }
-
-    /// <summary>
-    /// Gets whether the host shows the next prompt a session suggests, as a desktop does, for tests of what the node API
-    /// carries; false, the default, as a node shows none.
-    /// </summary>
-    internal bool ShowsPromptSuggestions { get; init; }
 }

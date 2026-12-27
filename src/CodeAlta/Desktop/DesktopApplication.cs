@@ -184,19 +184,20 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
     internal static NeoNavigationDecision DecideNavigation(NeoNavigationRequest request, Artifacts.DesktopArtifactViews? artifacts, DesktopMcpAppViews? mcpApps)
     {
         ArgumentNullException.ThrowIfNull(request);
-        // The window is the application, and a frame is a view: neither goes where the other does.
-        return (request.IsMainFrame
-            ? IsApplicationDocument(request.Uri)
-            : artifacts?.IsOfOpenView(request.Uri) == true || mcpApps?.IsOfOpenView(request.Uri) == true)
-            ? NeoNavigationDecision.Allow
-            : NeoNavigationDecision.Cancel;
+        if (request.IsMainFrame && IsApplicationDocument(request.Uri)) return NeoNavigationDecision.Allow;
+        if (artifacts?.IsOfOpenView(request.Uri) != true && mcpApps?.IsOfOpenView(request.Uri) != true) return NeoNavigationDecision.Cancel;
+
+        // WebKitGTK identifies the frame only when the response arrives. Let NeoAstra enforce the
+        // subframe restriction then, so a view can load without ever replacing the application.
+        if (!request.IsMainFrameKnown) return NeoNavigationDecision.AllowSubframe;
+        return request.IsMainFrame ? NeoNavigationDecision.Cancel : NeoNavigationDecision.Allow;
     }
 
     /// <summary>
     /// Allows the microphone, for this request only, to a document of the application while speech to prompt is
     /// turned on, and the list of the installed fonts, which Settings → Appearance → Fonts offers for the code
     /// font, to a document of the application, and the reading of the clipboard, which the Paste of the editors'
-    /// context menu needs (Ctrl+V needs none), to a document of the application; denies every other permission.
+    /// context menu needs (Ctrl+V needs none), and clipboard writes to a document of the application; denies every other permission.
     /// Nothing is kept in the profile of the view, so turning the feature off is enough to close the microphone.
     /// </summary>
     /// <param name="request">The permission the view asks for.</param>
@@ -211,6 +212,7 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
             NeoPermissionKind.Microphone => microphoneAllowed,
             NeoPermissionKind.LocalFonts => true,
             NeoPermissionKind.ClipboardRead => true,
+            NeoPermissionKind.ClipboardWrite => true,
             _ => false,
         };
         return own && allowed ? NeoPermissionDecision.AllowOnce : NeoPermissionDecision.DenyOnce;
@@ -910,6 +912,7 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
             return ValueTask.FromResult(DecideNavigation(request, state.ArtifactViews, state.McpAppViews));
         };
         view.ProcessFailed += (_, _) => state.Retention?.ProtectionRpc.InvalidatePage();
+        DesktopPageRecovery.Follow(view, application.Dispatcher);
         view.NewWindowRequested = static _ => ValueTask.FromResult(new NeoNewWindowDecision(NeoDecisionAction.Cancel));
         // The files attached to a prompt are chosen with the dialog of the system.
         view.FileChooserRequested = request => DesktopFileChooser.ChooseAsync(window, shell.Dialogs, request,
@@ -1606,7 +1609,7 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
         // `alta release-notes` reads them; the dialog opens through the requests of Settings to the page.
         var releaseNotes = state.ReleaseNotes = new Rpc.DesktopReleaseNotes(new CodeAltaReleaseNotes(DesktopCommandLine.Version), DesktopCommandLine.Version, desktopSettings);
         var altaCommands = state.AltaCommands = DesktopAltaTools.Attach(host, reminders.Reminders, state.PluginAlta, changesView, editorView,
-            new DesktopAltaTerminals(terminals, acceptsInput: !options.ReviewOwnedCommandPermissions),
+            new DesktopAltaTerminals(terminals, desktopSettings, acceptsInput: !options.ReviewOwnedCommandPermissions),
             new DesktopAltaAutomations(automations, host.ProjectCatalog, acceptsCommands: !options.ReviewOwnedCommandPermissions, placement,
                 fleetServers is { } waitingServers ? waitingServers.WaitingRunsAsync : null), worktrees, pluginWorkshop, workItems, new DesktopAltaAppearance(shell), spaceView,
             // A command a session starts in the background, what it types in a terminal, the command it gives an
@@ -2201,6 +2204,7 @@ internal sealed class DesktopApplication(DesktopLaunchOptions options, DesktopLo
         void ConfigureSecondaryView(NeoWindow secondary, global::NeoAstra.NeoAstra secondaryView)
         {
             DesktopWindowFocus.Follow(secondary, secondaryView, state.Application.Dispatcher);
+            DesktopPageRecovery.Follow(secondaryView, state.Application.Dispatcher);
             secondaryView.NavigationRequested = request => ValueTask.FromResult(DecideNavigation(request, state.ArtifactViews, state.McpAppViews));
             secondaryView.NewWindowRequested = static _ => ValueTask.FromResult(new NeoNewWindowDecision(NeoDecisionAction.Cancel));
             secondaryView.FileChooserRequested = request => DesktopFileChooser.ChooseAsync(secondary, state.Shell.Dialogs, request,
