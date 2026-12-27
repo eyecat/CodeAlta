@@ -1,14 +1,14 @@
 name: fork-release
 
 # The binaries of this fork: CodeAlta Desktop for each platform, as archives that need .NET 11 with
-# ASP.NET Core on the computer. A push builds them and keeps them with the run. "Run workflow" also publishes them as a
+# ASP.NET Core on the computer. A push to main builds them and keeps them with the run. "Run workflow" also publishes them as a
 # GitHub release (GitHub offers it only while this file is on the default branch).
 #
 # ci.yml stays as upstream has it. Its jobs for a tag publish to the NuGet account of upstream, so never push a version
 # tag here: the release below creates its tag with GITHUB_TOKEN, which starts no other workflow.
 on:
   push:
-    branches: [live-console-chat-switching]
+    branches: [main]
     paths-ignore:
     - '.alta/**'
     - 'doc/**'
