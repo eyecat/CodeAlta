@@ -16,7 +16,9 @@ internal sealed class FakeTerminalProgram : PseudoTerminal
 
     public ConcurrentQueue<(int Columns, int Rows)> Sizes { get; } = new();
     public bool Killed { get; private set; }
-    public override int ProcessId => 4242;
+    /// <summary>The process the program says it is; a test that needs a process that exists gives its own.</summary>
+    public int Process { get; init; } = 4242;
+    public override int ProcessId => Process;
     public override Task<int> Exited => _exited.Task;
 
     /// <summary>Whether its terminal is in line mode, as a pty is before a line editor reads the keys.</summary>
@@ -29,7 +31,10 @@ internal sealed class FakeTerminalProgram : PseudoTerminal
         get { lock (_typed) return _typed.ToString(); }
     }
 
-    public void Show(string text) => _shown.Add(Encoding.UTF8.GetBytes(text));
+    public void Show(string text) => Show(Encoding.UTF8.GetBytes(text));
+
+    /// <summary>The program writes bytes, all read at once: they can end in the middle of a letter.</summary>
+    public void Show(byte[] bytes) => _shown.Add(bytes);
 
     public void End(int code)
     {

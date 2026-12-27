@@ -248,6 +248,7 @@ import { pseudonymizationOffered } from "./explorer/projectSecurity";
 import { PseudonymizerModelsCard, pseudonymizerPageKey } from "./settings/PseudonymizerModelsCard";
 import { createTerminalWorkspace } from "./terminal/terminalWorkspace";
 import { TerminalPanel } from "./terminal/TerminalPanel";
+import { createAgentChats } from "./terminal/agentChats";
 import { createAutomationsHub } from "./automations/automationsHub";
 import { AutomationsPanel } from "./automations/AutomationsPanel";
 import { AutomationOriginContext, type AutomationOrigin } from "./automations/AutomationOrigin";
@@ -324,7 +325,7 @@ import { DiskUsagePanel } from "./diskUsage/DiskUsagePanel";
 import { createDiskUsageHub } from "./diskUsage/diskUsageHub";
 import "./diskUsage/diskUsage.css";
 import { useStorageMaintenance } from "./storage/useStorageMaintenance";
-import { browser as browserApi, diskUsage as diskUsageApi, storage } from "#neoastra";
+import { browser as browserApi, diskUsage as diskUsageApi, storage, terminalAgents as terminalAgentsService } from "#neoastra";
 import { BrowserTab, browserNotice } from "./browser/BrowserTab";
 import { OpenBrowserContext } from "./browser/openBrowser";
 import { keyOfChord, setBrowserShortcuts, shortcutChords } from "./browser/browserShortcuts";
@@ -3627,6 +3628,9 @@ function App({ initialWindow = null }: { initialWindow?: WindowsCurrentResponse 
   }
   const terminalEpoch = owned ? status?.hostEpoch ?? null : null;
   useEffect(() => terminalEpoch ? terminalWorkspace.hub.connect(terminalEpoch) : undefined, [terminalWorkspace, terminalEpoch]);
+  // The agents that run in terminals, their conversations and their drafts: kept here, outside the tabs that show them.
+  const [agentChats] = useState(() => createAgentChats(terminalAgentsService));
+  useEffect(() => { agentChats.connect(terminalEpoch ?? null); }, [agentChats, terminalEpoch]);
   // The built-in browser of the sessions: one link to the host for this window, and what is drawn above its views.
   const [browserHub] = useState(() => createBrowserHub(browserApi));
   const [viewOcclusion] = useState(() => createNativeViewOcclusion());
@@ -4017,6 +4021,17 @@ function App({ initialWindow = null }: { initialWindow?: WindowsCurrentResponse 
   async function createTerminal(terminalProjectId: string | null, terminalSessionId: string | null = null, checkout: string | null = null) {
     const terminal = await startTerminal(terminalProjectId, terminalSessionId, checkout);
     if (terminal) showTerminal(terminal);
+  }
+  // An agent started as the program of a new terminal, shown once the host lists it.
+  async function startAgentTerminal(agent: string, terminalProjectId: string | null) {
+    const reply = await agentChats.start(agent, terminalProjectId);
+    const id = reply.status === "ok" ? reply.terminal : null;
+    if (!id) { showToast({ intent: "danger", icon: "error", timeout: 8000, message: t("The agent could not be started.") }); return; }
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const listed = terminalWorkspace.hub.list().find(terminal => terminal.id === id);
+      if (listed) { showTerminal(listed); return; }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
   }
   // A new terminal, or nothing when it does not start: the toast says why.
   async function startTerminal(terminalProjectId: string | null, terminalSessionId: string | null, checkout: string | null = null): Promise<TerminalItem | null> {
@@ -8276,6 +8291,10 @@ function App({ initialWindow = null }: { initialWindow?: WindowsCurrentResponse 
               ? <TerminalPanel key={fileTabKey(tab)} workspace={terminalWorkspace} id={tab.terminalId ?? ""} terminal={terminalList.find(terminal => terminal.id === tab.terminalId)}
                 visible={visible && view === "workspace" && !settingsOpen} active={visible && sameFileTab(fileTabs.active, tab)} look={terminalLook} onLook={changeTerminalLook}
                 onActivate={activateShown(tab, visible)} rename={terminalWorkspace.hub.rename} onCloseTerminal={() => terminalWorkspace.hub.close(tab.terminalId ?? "")}
+                chats={agentChats} onStartAgent={owned ? agent => {
+                  const shown = terminalList.find(terminal => terminal.id === tab.terminalId);
+                  void startAgentTerminal(agent, shown?.projectId ?? (tab.projectId || null));
+                } : undefined}
                 onCreate={() => { const shown = terminalList.find(terminal => terminal.id === tab.terminalId); void createTerminal(shown?.projectId ?? (tab.projectId || null), shown?.sessionId ?? null); }} />
               : isChangesTab(tab)
               ? <ProjectChangesPanel key={fileTabKey(tab)} tab={tab} epoch={!status ? undefined : owned ? status.hostEpoch : null}

@@ -1,0 +1,95 @@
+name: fork-release
+
+# The binaries of this fork: CodeAlta Desktop for each platform, as archives that need .NET 11 with
+# ASP.NET Core on the computer. A push to main builds them and keeps them with the run. "Run workflow" also publishes them as a
+# GitHub release (GitHub offers it only while this file is on the default branch).
+#
+# ci.yml stays as upstream has it. Its jobs for a tag publish to the NuGet account of upstream, so never push a version
+# tag here: the release below creates its tag with GITHUB_TOKEN, which starts no other workflow.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+    - '.alta/**'
+    - 'doc/**'
+    - '*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  build:
+    name: "Build (${{ matrix.rid }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64, osx-x64, osx-arm64, linux-x64, linux-arm64]
+    # The SDK builds every platform from Linux, as the pack jobs of ci.yml do.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # MinVer versions the build from the tags of upstream, which "Sync fork" does not bring.
+      - name: "Fetch the tags of upstream"
+        run: git fetch --quiet --tags --force https://github.com/CodeAlta/CodeAlta.git
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: src/CodeAlta/frontend/package-lock.json
+      - name: "Publish"
+        run: dotnet publish src/CodeAlta/CodeAlta.csproj -c Release -r ${{ matrix.rid }} -o "out/codealta-${{ matrix.rid }}"
+      - name: "Archive"
+        run: |
+          set -euo pipefail
+          name=codealta-${{ matrix.rid }}
+          # The license asks for its text with the binaries.
+          cp license.txt "out/$name/"
+          mkdir dist
+          cd out
+          case "$name" in
+            *-win-*) zip -qr "../dist/$name.zip" "$name" ;;
+            *) tar -czf "../dist/$name.tar.gz" "$name" ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: codealta-${{ matrix.rid }}
+          path: dist/*
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    name: "Release"
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: codealta-*
+          path: dist
+          merge-multiple: true
+      - name: "Create the GitHub release"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum codealta-* > SHA256SUMS)
+          # Not a version by itself, so that MinVer never takes this tag for one.
+          tag=fork-$(date -u +%Y%m%d)-${{ github.run_number }}
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" \
+            --notes "CodeAlta Desktop built from $GITHUB_REPOSITORY at $GITHUB_SHA. Needs .NET 11 with ASP.NET Core. The programs are not signed."

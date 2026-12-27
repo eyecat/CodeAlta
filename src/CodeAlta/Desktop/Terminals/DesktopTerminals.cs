@@ -192,7 +192,14 @@ internal sealed class DesktopTerminals
     /// is closed.
     /// </summary>
     /// <returns>As <see cref="Create(TerminalRequest)"/>.</returns>
-    public (string Status, DesktopTerminal? Terminal) Create(TerminalRequest request, TerminalProgram program)
+    public (string Status, DesktopTerminal? Terminal) Create(TerminalRequest request, TerminalProgram program) => Create(request, program, null);
+
+    /// <summary>Creates a terminal that runs a program as it is, and tells its creator of it before anyone else knows it.</summary>
+    /// <param name="request">The terminal to create.</param>
+    /// <param name="program">Its program.</param>
+    /// <param name="created">Called with the terminal once its program has started, before the terminal is listed and before what the program writes is read; null for nothing.</param>
+    /// <returns>As <see cref="Create(TerminalRequest)"/>.</returns>
+    public (string Status, DesktopTerminal? Terminal) Create(TerminalRequest request, TerminalProgram program, Action<DesktopTerminal>? created)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(program);
@@ -232,6 +239,7 @@ internal sealed class DesktopTerminals
             }
             _terminals.Add(terminal);
         }
+        created?.Invoke(terminal);
         terminal.Start();
         Tell(list: true);
         return ("ok", terminal);

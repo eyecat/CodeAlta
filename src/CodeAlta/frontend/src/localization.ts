@@ -9,6 +9,7 @@ import { sessionAttachmentMessages } from "./sessionAttachments/messages";
 import { storageMessages } from "./storage/messages";
 import { diskUsageMessages } from "./diskUsage/messages";
 import { networkMessages } from "./network/messages";
+import { terminalAgentMessages } from "./terminal/agentMessages";
 import { sessionBranchMessages } from "./sessionBranch/messages";
 import { sessionChildrenMessages } from "./sessionChildren/messages";
 import { sessionArchiveMessages } from "./sessionArchive/messages";
@@ -3292,6 +3293,7 @@ export const messages = dictionary({
   ...storageMessages,
   ...diskUsageMessages,
   ...networkMessages,
+  ...terminalAgentMessages,
   ...sessionBranchMessages,
   ...sessionChildrenMessages,
   ...sessionArchiveMessages,
